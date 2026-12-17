@@ -35,6 +35,7 @@ concurrency:
 
 jobs:
   verify-gate-linux:
+    timeout-minutes: 35
     name: Release Gate / Linux Full Clean Verify
     runs-on: ubuntu-latest
     outputs:
@@ -45,6 +46,8 @@ jobs:
     steps:
       - name: Checkout Clean Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Resolve & Validate Release Metadata
         id: meta
@@ -117,12 +120,12 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          cache-provider: basic
+          cache-disabled: true
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
-          packages: 'platform-tools build-tools;35.0.1 cmake;3.22.1 ndk;27.3.13750724'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 cmake;3.22.1 ndk;27.3.13750724'
 
       - name: Full Clean Build & All Unit Tests (Linux)
         shell: bash
@@ -133,11 +136,14 @@ jobs:
           python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
 
   verify-gate-windows:
+    timeout-minutes: 35
     name: Release Gate / Windows Full Clean Verify
     runs-on: windows-latest
     steps:
       - name: Checkout Clean Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Java 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -148,7 +154,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          cache-provider: basic
+          cache-disabled: true
 
       - name: Setup .NET 8
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
@@ -184,6 +190,7 @@ jobs:
           retention-days: 1
 
   verify-gate:
+    timeout-minutes: 35
     name: Release Gate / Verify Gate
     needs: [verify-gate-linux, verify-gate-windows]
     runs-on: ubuntu-latest
@@ -201,6 +208,7 @@ jobs:
           echo "Both Linux and Windows clean-room verification gates passed for ${VERSION_TAG}."
 
   build-and-publish:
+    timeout-minutes: 35
     name: Release / Build & Publish
     needs: verify-gate
     runs-on: ubuntu-latest
@@ -209,6 +217,8 @@ jobs:
     steps:
       - name: Checkout Clean Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Java 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -219,12 +229,12 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          cache-provider: basic
+          cache-disabled: true
 
       - name: Setup Android SDK, Build-Tools & NDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
-          packages: 'platform-tools build-tools;35.0.1 cmake;3.22.1 ndk;27.3.13750724'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 cmake;3.22.1 ndk;27.3.13750724'
 
       - name: Download Verified Win11 Launcher Binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

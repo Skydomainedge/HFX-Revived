@@ -1,6 +1,6 @@
 # GitHub 远端治理规则激活指南（Branch / Tag Rulesets、Actions 权限与 Secrets）
 
-> **适用仓库**：`Skydomainedge/HFX-Revived`  
+> **适用仓库**：`Skydomainedge/HFX-Revived`
 > **生效边界说明**：本仓库已通过 `.github/` 目录落盘 CI/CD 流水线、PR 治理、Dependabot 与 `CODEOWNERS`，但 **分支保护（Branch Rulesets）、标签保护（Tag Rulesets）、Actions 默认令牌权限及签名 Secrets 无法仅通过仓库文件生效**，必须由仓库管理员在 GitHub 网页端或通过 `gh api` 手动激活。
 
 ---

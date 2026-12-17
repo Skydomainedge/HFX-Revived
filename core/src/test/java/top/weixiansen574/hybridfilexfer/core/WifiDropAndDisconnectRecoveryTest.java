@@ -66,6 +66,7 @@ public class WifiDropAndDisconnectRecoveryTest {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicBoolean frozen = new AtomicBoolean(false);
         private final AtomicBoolean forwardDataToTarget = new AtomicBoolean(true);
+        private final Object faultLock = new Object();
         private final List<SocketChannel> clientSockets = new CopyOnWriteArrayList<>();
         private final List<SocketChannel> serverSockets = new CopyOnWriteArrayList<>();
         private final CountDownLatch firstPairEstablished = new CountDownLatch(1);
@@ -85,20 +86,23 @@ public class WifiDropAndDisconnectRecoveryTest {
         }
 
         boolean awaitConnection(long timeoutMs) throws InterruptedException {
-            return firstPairEstablished.await(timeoutMs, TimeUnit.MILLISECONDS);
+            return awaitLatch(firstPairEstablished, timeoutMs, TimeUnit.MILLISECONDS);
         }
 
         void blackholeBothSides() {
-            frozen.set(true);
+            synchronized (faultLock) {
+                frozen.set(true);
+            }
         }
 
-        void breakOneSideKeepOtherHalfOpen(boolean closeServerSide) {
-            frozen.set(true);
-            List<SocketChannel> toClose = closeServerSide ? serverSockets : clientSockets;
-            for (SocketChannel sc : toClose) {
-                try {
+        void breakOneSideKeepOtherHalfOpen(boolean closeServerSide) throws IOException {
+            synchronized (faultLock) {
+                frozen.set(true);
+                List<SocketChannel> toClose = closeServerSide ? serverSockets : clientSockets;
+                assertFalse("Fault requires an established proxy endpoint", toClose.isEmpty());
+                for (SocketChannel sc : toClose) {
+                    sc.socket().setSoLinger(true, 0);
                     sc.close();
-                } catch (IOException ignored) {
                 }
             }
         }
@@ -108,11 +112,15 @@ public class WifiDropAndDisconnectRecoveryTest {
                 try {
                     SocketChannel clientSc = acceptChannel.accept();
                     SocketChannel serverSc = SocketChannel.open(new InetSocketAddress("127.0.0.1", targetPort));
-                    clientSockets.add(clientSc);
-                    serverSockets.add(serverSc);
-                    firstPairEstablished.countDown();
-                    spawnPump(clientSc, serverSc, "proxy-c2s");
-                    spawnPump(serverSc, clientSc, "proxy-s2c");
+                    clientSc.configureBlocking(false);
+                    serverSc.configureBlocking(false);
+                    synchronized (faultLock) {
+                        clientSockets.add(clientSc);
+                        serverSockets.add(serverSc);
+                        spawnPump(clientSc, serverSc, "proxy-c2s");
+                        spawnPump(serverSc, clientSc, "proxy-s2c");
+                        firstPairEstablished.countDown();
+                    }
                 } catch (IOException e) {
                     if (closed.get()) {
                         break;
@@ -130,18 +138,29 @@ public class WifiDropAndDisconnectRecoveryTest {
                             Thread.sleep(20L);
                             continue;
                         }
-                        buf.clear();
-                        int n = src.read(buf);
-                        if (n == -1) {
-                            if (!frozen.get()) {
+                        int n;
+                        synchronized (faultLock) {
+                            if (frozen.get()) continue;
+                            buf.clear();
+                            n = src.read(buf);
+                            if (n == -1) {
                                 dst.shutdownOutput();
+                                break;
                             }
-                            break;
+                        }
+                        if (n == 0) {
+                            Thread.sleep(1L);
+                            continue;
                         }
                         if (n > 0 && forwardDataToTarget.get()) {
                             buf.flip();
                             while (buf.hasRemaining() && !frozen.get()) {
-                                dst.write(buf);
+                                int written;
+                                synchronized (faultLock) {
+                                    if (frozen.get()) break;
+                                    written = dst.write(buf);
+                                }
+                                if (written == 0) Thread.sleep(1L);
                             }
                         }
                     }
@@ -282,13 +301,13 @@ public class WifiDropAndDisconnectRecoveryTest {
                 } catch (IOException ignored) {
                 }
             });
-            assertTrue("Server must start", listening.await(5, TimeUnit.SECONDS));
+            assertTrue("Server must start", awaitLatch(listening, 5, TimeUnit.SECONDS));
             int port = server.getBoundPort();
 
             ProxyRoutingClient client = new ProxyRoutingClient("127.0.0.1", port, clientRoot.getAbsolutePath(), 0);
             client.setTransferAbortTimeoutMs(400L);
             assertTrue("Client connect must succeed", client.connect(new NoOpConnectCallback()));
-            assertTrue("Server connect must complete", serverConnected.await(5, TimeUnit.SECONDS));
+            assertTrue("Server connect must complete", awaitLatch(serverConnected, 5, TimeUnit.SECONDS));
 
             // Replace the wlan0 TransferConnection pair on client+server with a FaultyWifiProxy pair
             // so we can simulate an authentic half-open Wi-Fi SSID switch (one side resets, peer stays silent).
@@ -339,17 +358,17 @@ public class WifiDropAndDisconnectRecoveryTest {
                                 @Override public void onIncomplete() { serverIncomplete.set(true); }
                             }));
 
-                    Boolean keepAlive = transferFuture.get(5, TimeUnit.SECONDS);
+                    Boolean keepAlive = awaitFuture(transferFuture, 5, TimeUnit.SECONDS);
                     assertFalse("Broken Wi-Fi transfer must return keepAlive=false", keepAlive);
                     assertTrue("Server must report onIncomplete()", serverIncomplete.get());
                     assertTrue("Client must report onIncomplete() without hanging on half-open Wi-Fi",
-                            clientIncomplete.await(4, TimeUnit.SECONDS));
+                            awaitLatch(clientIncomplete, 4, TimeUnit.SECONDS));
                     assertTrue("Client control loop must terminate promptly",
-                            clientLoopEnded.await(4, TimeUnit.SECONDS));
+                            awaitLatch(clientLoopEnded, 4, TimeUnit.SECONDS));
 
                     server.disconnect();
-                    clientLoop.get(3, TimeUnit.SECONDS);
-                    srvFuture.get(3, TimeUnit.SECONDS);
+                    awaitFuture(clientLoop, 3, TimeUnit.SECONDS);
+                    awaitFuture(srvFuture, 3, TimeUnit.SECONDS);
                 }
             }
         } finally {
@@ -389,13 +408,13 @@ public class WifiDropAndDisconnectRecoveryTest {
                 } catch (IOException ignored) {
                 }
             });
-            assertTrue(listening.await(5, TimeUnit.SECONDS));
+            assertTrue(awaitLatch(listening, 5, TimeUnit.SECONDS));
 
             ProxyRoutingClient client = new ProxyRoutingClient("127.0.0.1", server.getBoundPort(),
                     clientRoot.getAbsolutePath(), 0);
             client.setTransferAbortTimeoutMs(2500L);
             assertTrue(client.connect(new NoOpConnectCallback()));
-            assertTrue(serverConnected.await(5, TimeUnit.SECONDS));
+            assertTrue(awaitLatch(serverConnected, 5, TimeUnit.SECONDS));
 
             int wifiIdx = findRailIndex(server.connections, "wlan0");
             try (ServerSocketChannel pairSrv = ServerSocketChannel.open()) {
@@ -441,7 +460,7 @@ public class WifiDropAndDisconnectRecoveryTest {
                         }
                     });
 
-                    assertTrue("Client must enter receiving state", clientReceiving.await(3, TimeUnit.SECONDS));
+                    assertTrue("Client must enter receiving state", awaitLatch(clientReceiving, 3, TimeUnit.SECONDS));
                     Thread.sleep(150L);
 
                     // Previously: calling disconnectGracefully() while control loop held controlLock
@@ -449,14 +468,14 @@ public class WifiDropAndDisconnectRecoveryTest {
                     long startMs = System.currentTimeMillis();
                     Future<?> clientDisc = exec.submit(client::disconnectGracefully);
                     Future<?> serverDisc = exec.submit(server::disconnect);
-                    clientDisc.get(3, TimeUnit.SECONDS);
-                    serverDisc.get(3, TimeUnit.SECONDS);
+                    awaitFuture(clientDisc, 3, TimeUnit.SECONDS);
+                    awaitFuture(serverDisc, 3, TimeUnit.SECONDS);
                     long elapsedMs = System.currentTimeMillis() - startMs;
 
                     assertTrue("Disconnect must finish quickly without controlLock deadlock, took " + elapsedMs + "ms",
                             elapsedMs < 3000L);
-                    assertTrue("Client loop must exit after disconnect", clientLoopEnded.await(3, TimeUnit.SECONDS));
-                    transferFuture.get(3, TimeUnit.SECONDS);
+                    assertTrue("Client loop must exit after disconnect", awaitLatch(clientLoopEnded, 3, TimeUnit.SECONDS));
+                    awaitFuture(transferFuture, 3, TimeUnit.SECONDS);
                 }
             }
         } finally {
@@ -510,7 +529,7 @@ public class WifiDropAndDisconnectRecoveryTest {
                     server.startControlLoop(new NoOpClientCallback());
                     return null;
                 });
-                assertTrue(listening.await(5, TimeUnit.SECONDS));
+                assertTrue(awaitLatch(listening, 5, TimeUnit.SECONDS));
                 client = new ProxyRoutingClient("127.0.0.1", server.getBoundPort(),
                         clientRoot.getAbsolutePath(), proxy.getPort());
                 client.setClientCapabilities(ProtocolConstants.ALL_V4_5_CAPS);
@@ -518,8 +537,8 @@ public class WifiDropAndDisconnectRecoveryTest {
                 final ProxyRoutingClient activeClient = client;
                 Future<Boolean> connectTask = executor.submit(() -> activeClient.connect(new NoOpConnectCallback()));
                 assertTrue("Blackhole must receive a real TCP connection", proxy.awaitConnection(3000));
-                assertTrue("Blackholed rail must not abort L2", connectTask.get(6, TimeUnit.SECONDS));
-                assertTrue(connected.await(3, TimeUnit.SECONDS));
+                assertTrue("Blackholed rail must not abort L2", awaitFuture(connectTask, 6, TimeUnit.SECONDS));
+                assertTrue(awaitLatch(connected, 3, TimeUnit.SECONDS));
                 org.junit.Assert.assertEquals(0, acceptFailures.get());
                 org.junit.Assert.assertEquals(keepAdbRail, client.hasActiveDataRails());
                 org.junit.Assert.assertEquals(keepAdbRail, server.hasActiveDataRails());
@@ -544,10 +563,10 @@ public class WifiDropAndDisconnectRecoveryTest {
                 long deadline = started + TimeUnit.MILLISECONDS.toNanos(3500);
                 Future<?> clientDisconnect = executor.submit(activeClient::disconnectGracefully);
                 Future<?> serverDisconnect = executor.submit(server::disconnect);
-                clientDisconnect.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                serverDisconnect.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                clientLoop.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-                serverTask.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                awaitFuture(clientDisconnect, Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                awaitFuture(serverDisconnect, Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                awaitFuture(clientLoop, Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                awaitFuture(serverTask, Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
                 long elapsed = System.nanoTime() - started;
                 assertTrue("Blackhole teardown must take strictly <3500ms; took "
                         + TimeUnit.NANOSECONDS.toMillis(elapsed) + "ms",
@@ -559,7 +578,36 @@ public class WifiDropAndDisconnectRecoveryTest {
             if (client != null) client.disconnectGracefully();
             server.close();
             executor.shutdownNow();
-            assertTrue("Blackhole test workers must stop", executor.awaitTermination(3, TimeUnit.SECONDS));
+            assertTrue("Blackhole test workers must stop", awaitExecutor(executor, 3, TimeUnit.SECONDS));
+        }
+    }
+
+    private static String threadDump() {
+        StringBuilder dump = new StringBuilder("Timed out; thread dump:\n");
+        for (java.util.Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+            dump.append(entry.getKey().getName()).append(" ").append(entry.getKey().getState()).append('\n');
+            for (StackTraceElement frame : entry.getValue()) dump.append("    at ").append(frame).append('\n');
+        }
+        return dump.toString();
+    }
+
+    private static boolean awaitLatch(CountDownLatch latch, long timeout, TimeUnit unit) throws InterruptedException {
+        boolean done = latch.await(timeout, unit);
+        if (!done) throw new AssertionError(threadDump());
+        return true;
+    }
+
+    private static boolean awaitExecutor(ExecutorService executor, long timeout, TimeUnit unit) throws InterruptedException {
+        boolean done = executor.awaitTermination(timeout, unit);
+        if (!done) throw new AssertionError(threadDump());
+        return true;
+    }
+
+    private static <T> T awaitFuture(Future<T> future, long timeout, TimeUnit unit) throws Exception {
+        try {
+            return future.get(timeout, unit);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new AssertionError(threadDump(), e);
         }
     }
 

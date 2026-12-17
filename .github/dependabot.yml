@@ -48,13 +48,12 @@ updates:
         patterns:
           - "androidx.*"
           - "com.google.android.*"
-          - "dev.rikka.shizuku:*"
+          - "com.github.topjohnwu.libsu:*"
           - "io.github.l4digital:*"
       core-and-pc-runtime:
         patterns:
           - "com.google.code.gson:*"
           - "com.google.zxing:*"
-          - "org.jmdns:*"
           - "org.slf4j:*"
           - "org.jetbrains:*"
       testing:

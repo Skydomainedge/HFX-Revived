@@ -51,8 +51,10 @@
 /.yamllint.yml @Skydomainedge
 /.markdownlint-cli2.yaml @Skydomainedge
 /config/ @Skydomainedge
-/build.gradle @Skydomainedge
-/settings.gradle @Skydomainedge
+/build.gradle.kts @Skydomainedge
+/settings.gradle.kts @Skydomainedge
+/*.gradle.kts @Skydomainedge
+/third_party/ @Skydomainedge
 /gradle.properties @Skydomainedge
 /gradle/ @Skydomainedge
 /gradlew @Skydomainedge

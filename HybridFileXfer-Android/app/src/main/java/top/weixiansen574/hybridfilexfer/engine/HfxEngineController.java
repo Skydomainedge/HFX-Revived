@@ -194,7 +194,7 @@ public class HfxEngineController implements AutoCloseable {
     }
 
     public void configurePairDefaults(int serverPort, int ioMode, int localBuffers, int remoteBuffers) {
-        if (serverPort > 0) this.defaultPairServerPort = serverPort;
+        if (serverPort >= 0) this.defaultPairServerPort = serverPort;
         this.defaultPairIoMode = Math.max(0, ioMode);
         if (localBuffers >= 16) this.defaultPairLocalBuffers = localBuffers;
         if (remoteBuffers >= 16) this.defaultPairRemoteBuffers = remoteBuffers;
@@ -743,7 +743,7 @@ public class HfxEngineController implements AutoCloseable {
             throw new ControllerException(JsonRpcError.INTERNAL_ERROR, "Server backend not configured");
         }
         final IpcPayloads.ServerStartParams p = params != null ? params : new IpcPayloads.ServerStartParams();
-        final int port = p.port > 0 ? p.port : ProtocolConstants.DEFAULT_CONTROL_PORT;
+        final int port = p.port >= 0 ? p.port : ProtocolConstants.DEFAULT_CONTROL_PORT;
         final List<ServerNetInterface> selectedInterfaces = resolveServerInterfaces(p);
         if (selectedInterfaces.isEmpty()) {
             throw new ControllerException(JsonRpcError.INVALID_PARAMS, "No network interfaces selected",
@@ -850,12 +850,12 @@ public class HfxEngineController implements AutoCloseable {
 
                         @Override
                         public void onBindFailed(int failedPort) {
-                            CountDownLatch latch = activeServerBoundLatch;
-                            if (latch != null) latch.countDown();
                             emitEvent(IpcEvents.DIAGNOSTIC_WARNING,
                                     new IpcPayloads.DiagnosticWarningPayload("BIND_FAILED",
                                             "Failed to bind server port " + failedPort));
                             transitionIfCurrent(mySessionId, SessionState.ERROR, "Bind failed on port " + failedPort);
+                            CountDownLatch latch = activeServerBoundLatch;
+                            if (latch != null) latch.countDown();
                         }
 
                         @Override
@@ -1186,9 +1186,14 @@ public class HfxEngineController implements AutoCloseable {
                             new Task("cancel-transfer", this::cancelTransfer),
                             new Task("cancel-pairing", this::cancelPairing)),
                     java.util.Arrays.asList(
-                            new Task("server", this::stopServer),
+                            new Task("server", () -> {
+                                try {
+                                    stopServer();
+                                } finally {
+                                    serverExecutor.shutdownNow();
+                                }
+                            }),
                             new Task("advertising", mdnsBridge::stopAdvertising),
-                            new Task("server-workers", () -> serverExecutor.shutdownNow()),
                             new Task("transfer-workers", () -> transferExecutor.shutdownNow()),
                             new Task("pair-workers", () -> pairExecutor.shutdownNow())));
         }

@@ -14,6 +14,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,6 +22,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -157,7 +159,17 @@ public class MdnsExitRegressionTest {
             PcEngineRuntime.EngineConfig config = new PcEngineRuntime.EngineConfig();
             config.trustedPeersPath = parsed.trustedPeersPath;
             config.qrTempDir = parsed.qrTempDir;
-            try (PcEngineRuntime runtime = new PcEngineRuntime(config)) {
+            IpcDtos.NicInfo loopback = new IpcDtos.NicInfo();
+            loopback.name = "fixture-loopback";
+            loopback.ip = "127.0.0.1";
+            NicSelector selector = new NicSelector() {
+                @Override public List<IpcDtos.NicInfo> selectLocalNics() {
+                    return Collections.singletonList(loopback);
+                }
+            };
+            MdnsManager.MdnsBindingFactory bindings = (nic, hostName, sink) ->
+                    new UdpMdnsNicBinding(nic.ip, sink, new InetSocketAddress("127.0.0.1", 0), false);
+            try (PcEngineRuntime runtime = new PcEngineRuntime(config, selector, null, null, bindings)) {
                 int boundNicCount = runtime.getMdnsManager().getBoundNicCount();
                 if (boundNicCount < 1) {
                     throw new IllegalStateException("Expected at least one real UDP mDNS binding");

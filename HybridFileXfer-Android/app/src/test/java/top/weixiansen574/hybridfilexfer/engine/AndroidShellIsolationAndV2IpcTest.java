@@ -119,6 +119,10 @@ public class AndroidShellIsolationAndV2IpcTest {
     }
 
     private static HfxEngineController controller() {
+        return controller(() -> { });
+    }
+
+    private static HfxEngineController controller(Runnable afterStop) {
         HfxEngineController.ServerSessionBackend backend = new HfxEngineController.ServerSessionBackend() {
             @Override public AbstractHFXServer acquireServer(int mode) { return new LoopbackServer(); }
             @Override public void releaseServer(AbstractHFXServer server) { }
@@ -131,7 +135,84 @@ public class AndroidShellIsolationAndV2IpcTest {
             @Override public boolean deleteLocalFile(AbstractHFXServer server, String path) { return new File(path).delete(); }
             @Override public RemoteFile resolveLocalFile(AbstractHFXServer server, String path) { return new RemoteFile(new File(path)); }
         };
-        return new HfxEngineController("android-v2-test", "JVM phone", new UsbNicAdvisor(), backend);
+        return new HfxEngineController("android-v2-test", "JVM phone", new UsbNicAdvisor(), backend) {
+            @Override public IpcPayloads.OkResult stopServer() {
+                IpcPayloads.OkResult result = super.stopServer();
+                afterStop.run();
+                return result;
+            }
+        };
+    }
+
+    @Test(timeout = 15000) public void gracefulShutdownWritesShutdownBeforeServerWorkerInterrupt() throws Exception {
+        verifyControlShutdown(false);
+    }
+
+    @Test(timeout = 15000) public void unexpectedControlEofRemainsAnErrorAndClosesClient() throws Exception {
+        verifyControlShutdown(true);
+    }
+
+    private void verifyControlShutdown(boolean unexpectedEof) throws Exception {
+        List<String> teardownOrder = new CopyOnWriteArrayList<>();
+        java.util.concurrent.ThreadPoolExecutor workers = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>(), task -> {
+                    Thread thread = new Thread(task, "hfx-test-server-worker");
+                    thread.setDaemon(true);
+                    return thread;
+                }) {
+            @Override public List<Runnable> shutdownNow() {
+                teardownOrder.add("interrupt-workers");
+                return super.shutdownNow();
+            }
+        };
+        ExecutorService clientExecutor = Executors.newSingleThreadExecutor();
+        LoopbackClient client = null;
+        try (HfxEngineController engine = controller(() -> teardownOrder.add("server-stopped"))) {
+            java.lang.reflect.Field executorField = HfxEngineController.class.getDeclaredField("serverExecutor");
+            executorField.setAccessible(true);
+            ((ExecutorService) executorField.get(engine)).shutdownNow();
+            executorField.set(engine, workers);
+            CountDownLatch listening = new CountDownLatch(1);
+            CountDownLatch connected = new CountDownLatch(1);
+            CountDownLatch loopStarted = new CountDownLatch(1);
+            engine.addEventListener((name, payload) -> {
+                if (IpcEvents.RAIL_STATUS.equals(name) && IpcJson.toJson(payload).contains("WAITING")) listening.countDown();
+                if (IpcEvents.SESSION_STATE_CHANGED.equals(name) && engine.getState() == SessionState.CONNECTED) connected.countDown();
+            });
+            int port;
+            try (ServerSocket reservation = new ServerSocket(0)) { port = reservation.getLocalPort(); }
+            result(engine, "server.start", "{\"port\":" + port + ",\"localBufferCount\":16,\"remoteBufferCount\":16,"
+                    + "\"selectedRails\":[{\"name\":\"wlan0\",\"ip\":\"127.0.0.1\",\"railType\":\"WIFI\",\"streamCount\":1}]}");
+            assertTrue("Server must listen", listening.await(3, TimeUnit.SECONDS));
+            client = new LoopbackClient("127.0.0.1", port, temporary.newFolder().getAbsolutePath());
+            assertTrue("Real control and data handshake must complete", client.connect(new NoOpConnectCallback()));
+            LoopbackClient peer = client;
+            Future<?> control = clientExecutor.submit(() -> { peer.start(null, loopStarted::countDown); return null; });
+            assertTrue("Controller must connect", connected.await(3, TimeUnit.SECONDS));
+            assertTrue("Client reader must start", loopStarted.await(3, TimeUnit.SECONDS));
+            if (unexpectedEof) {
+                java.lang.reflect.Field serverField = HfxEngineController.class.getDeclaredField("activeServer");
+                serverField.setAccessible(true);
+                ((AbstractHFXServer) serverField.get(engine)).close();
+                java.util.concurrent.ExecutionException error = org.junit.Assert.assertThrows(
+                        java.util.concurrent.ExecutionException.class, () -> control.get(3, TimeUnit.SECONDS));
+                assertTrue("Missing SHUTDOWN must remain an EOF error", error.getCause() instanceof java.io.EOFException);
+                assertTrue(error.getCause().getMessage().contains("Unexpected EOF"));
+            } else {
+                long start = System.nanoTime();
+                assertTrue(engine.shutdown().ok);
+                assertTrue("Shutdown must remain bounded", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) <= 3500L);
+                control.get(3, TimeUnit.SECONDS);
+                assertEquals(Arrays.asList("server-stopped", "interrupt-workers"), teardownOrder);
+                assertTrue("Server worker must terminate", workers.awaitTermination(1, TimeUnit.SECONDS));
+            }
+            assertFalse("Control socket must close on graceful shutdown and unexpected EOF", client.isControlSessionAlive());
+        } finally {
+            if (client != null) client.requestShutdown();
+            workers.shutdownNow();
+            clientExecutor.shutdownNow();
+            assertTrue(clientExecutor.awaitTermination(1, TimeUnit.SECONDS));
+        }
     }
 
     private static JsonRpcResponse rpc(HfxEngineController c, String method, String params) {

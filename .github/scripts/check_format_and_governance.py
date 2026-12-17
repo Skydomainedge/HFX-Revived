@@ -145,6 +145,7 @@ def check_yaml_and_workflows() -> None:
 
 
 def check_workflow_supply_chain_and_scripts(wf: Path, lines: list[str]) -> None:
+    check_workflow_timeouts_credentials_and_sdk(wf, lines)
     # 1. Version pinning on all third-party actions
     for idx, line in enumerate(lines, 1):
         m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
@@ -203,6 +204,64 @@ def check_workflow_supply_chain_and_scripts(wf: Path, lines: list[str]) -> None:
         write_jobs = re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\n(?:    .*\n)*?      contents:\s*write\b", text)
         if write_jobs != ["build-and-publish"]:
             fail(f"release.yml: contents:write must be granted ONLY to build-and-publish (found: {write_jobs})")
+
+
+def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> None:
+    """Check explicit job/step mappings without adding a YAML runtime dependency."""
+    def blocks(pattern: str, source: list[str]) -> Iterable[tuple[str, list[str]]]:
+        starts = [(i, m.group(1)) for i, line in enumerate(source)
+                  if (m := re.match(pattern, line))]
+        for n, (start, name) in enumerate(starts):
+            end = starts[n + 1][0] if n + 1 < len(starts) else len(source)
+            yield name, source[start:end]
+
+    jobs_start = next((i for i, line in enumerate(lines) if line == "jobs:"), None)
+    if jobs_start is None:
+        fail(f"{rel(wf)}: missing jobs mapping")
+        return
+    jobs = lines[jobs_start + 1:]
+    for job, body in blocks(r"^  ([\w-]+):\s*$", jobs):
+        timeouts = [line.partition(":")[2].split("#", 1)[0].strip()
+                    for line in body if line.startswith("    timeout-minutes:")]
+        if len(timeouts) != 1 or not re.fullmatch(r"[1-9]\d*|\$\{\{.+\}\}", timeouts[0]):
+            fail(f"{rel(wf)}: job {job} must specify a positive timeout-minutes or expression")
+
+    catalog = (REPO_ROOT / "gradle/libs.versions.toml").read_text(encoding="utf-8")
+    versions = {}
+    for key in ("compileSdk", "ndk", "cmake"):
+        match = re.search(rf'(?m)^{key}\s*=\s*"([^"\n]+)"\s*$', catalog)
+        if not match:
+            fail(f"gradle/libs.versions.toml: missing {key} version")
+            return
+        versions[key] = match.group(1)
+    sdk = versions["compileSdk"]
+    expected = {"platform-tools", f"platforms;android-{sdk}", f"build-tools;{sdk}.0.0",
+                f"ndk;{versions['ndk']}", f"cmake;{versions['cmake']}"}
+    android_steps = 0
+    for _, step in blocks(r"^      - (.+)$", jobs):
+        uses = next((m.group(1).strip("'\"") for line in step
+                     if (m := re.match(r"^\s{6}(?:- |  )uses:\s*([^\s#]+)", line))), "")
+        # Inputs belong to this step's with mapping, never to env or another step.
+        with_start = next((i for i, line in enumerate(step) if line == "        with:"), None)
+        inputs = {}
+        if with_start is not None:
+            for line in step[with_start + 1:]:
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                if not line.startswith("          "):
+                    break
+                match = re.match(r"^          ([\w-]+):\s*(.*?)\s*(?:#.*)?$", line)
+                if match:
+                    inputs[match.group(1)] = match.group(2).strip("'\"")
+        if uses.startswith("actions/checkout@") and inputs.get("persist-credentials") != "false":
+            fail(f"{rel(wf)}: every actions/checkout must specify persist-credentials: false")
+        if uses.startswith("android-actions/setup-android@") and wf.name in ("ci.yml", "release.yml"):
+            android_steps += 1
+            actual = set(inputs.get("packages", "").split())
+            if actual != expected:
+                fail(f"{rel(wf)}: Android SDK packages must match catalog: {sorted(expected)}; got {sorted(actual)}")
+    if wf.name in ("ci.yml", "release.yml") and not android_steps:
+        fail(f"{rel(wf)}: missing explicit Android SDK setup packages")
 
 
 def check_repo_hygiene_and_decoupling() -> None:

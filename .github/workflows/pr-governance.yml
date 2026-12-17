@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   semantic-title:
+    timeout-minutes: 10
     name: PR Governance / Semantic Title
     runs-on: ubuntu-latest
     permissions:
@@ -65,6 +66,7 @@ jobs:
           requireScope: false
 
   auto-label:
+    timeout-minutes: 10
     name: PR Governance / Auto Label
     if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
@@ -79,6 +81,7 @@ jobs:
           sync-labels: true
 
   decoupling-visibility:
+    timeout-minutes: 10
     name: PR Governance / Module Boundary Summary
     runs-on: ubuntu-latest
     permissions:
@@ -86,6 +89,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Analyze Touched Module Boundaries
         id: boundary
