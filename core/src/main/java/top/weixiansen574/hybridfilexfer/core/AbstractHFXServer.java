@@ -180,11 +180,12 @@ public abstract class AbstractHFXServer extends HFXService {
                     ctrl.readFully(clientHmac);
                     byte[] secret = authProvider.lookupPairSecret(clientId);
                     boolean authOk = HmacAuth.verifyHandshakeHmac(secret, nonceC, nonceS, clientId, clientHmac);
-                    ctrl.writeBoolean(authOk);
                     if (!authOk) {
                         callback.onAuthFailed(clientId, secret == null ? "unknown_client" : "invalid_hmac");
+                        ctrl.writeBoolean(false);
                         continue;
                     }
+                    ctrl.writeBoolean(true);
                     authProvider.onAuthSucceeded(clientId);
                     callback.onAuthSucceeded(clientId);
                 }

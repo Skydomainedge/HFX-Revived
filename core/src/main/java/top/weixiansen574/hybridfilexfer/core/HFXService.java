@@ -251,6 +251,16 @@ public abstract class HFXService {
         }
     }
 
+    private void closeControlChannelQuietly() {
+        DataByteChannel channel = this.ctChannel;
+        if (channel != null) {
+            try {
+                channel.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
     protected void awaitTransferThreadsQuietly(long timeoutMs) {
         long deadline = System.currentTimeMillis() + Math.max(50L, timeoutMs);
         List<Thread> workers = this.activeTransferThreads;
@@ -755,6 +765,7 @@ public abstract class HFXService {
                 speedMonitorThread.cancel();
                 readFileCall.shutdownByConnectionBreak();
                 readThread.interrupt();
+                closeControlChannelQuietly();
                 closeTransferConnectionsQuietly();
                 abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
                 callback.onIncomplete();
@@ -769,6 +780,7 @@ public abstract class HFXService {
                 } catch (IOException e) {
                     readFileCall.shutdownByConnectionBreak();
                     readThread.interrupt();
+                    closeControlChannelQuietly();
                     closeTransferConnectionsQuietly();
                     abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
                     callback.onIncomplete();
@@ -788,6 +800,7 @@ public abstract class HFXService {
             if (dataChannelBroken.get()) {
                 readFileCall.shutdownByConnectionBreak();
                 readThread.interrupt();
+                closeControlChannelQuietly();
                 closeTransferConnectionsQuietly();
                 abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
                 callback.onIncomplete();
@@ -815,6 +828,7 @@ public abstract class HFXService {
             if (taskFailed || dataChannelBroken.get()) {
                 readFileCall.shutdownByConnectionBreak();
                 readThread.interrupt();
+                closeControlChannelQuietly();
                 closeTransferConnectionsQuietly();
                 abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
                 callback.onIncomplete();
@@ -845,6 +859,7 @@ public abstract class HFXService {
                 callback.onReadFileError(ex);
                 return true;
             } catch (IOException e) {
+                closeControlChannelQuietly();
                 closeTransferConnectionsQuietly();
                 callback.onIncomplete();
                 return false;
@@ -883,6 +898,10 @@ public abstract class HFXService {
                 @Override
                 public void run() {
                     dataChannelBroken.set(true);
+                    Selector selector = activeTransferControlSelector;
+                    if (selector != null) {
+                        selector.wakeup();
+                    }
                 }
             };
             for (int i = 0; i < connections.size(); i++) {
@@ -906,7 +925,7 @@ public abstract class HFXService {
             writeThread.start();
 
             try {
-                writeFileTask.get();
+                awaitWriteFileTaskWithControlEofAwareness(writeFileTask, writeThread, writeFileCall, dataChannelBroken);
             } catch (InterruptedException | ExecutionException e) {
                 speedMonitorThread.cancel();
                 Throwable cause = e.getCause();
@@ -918,6 +937,7 @@ public abstract class HFXService {
                     ctChannel.writeBoolean(false);
                     ctChannel.writeUTF(ex);
                 } catch (IOException ioEx) {
+                    closeControlChannelQuietly();
                     closeTransferConnectionsQuietly();
                     abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
                     callback.onIncomplete();
@@ -935,14 +955,9 @@ public abstract class HFXService {
 
             if (dataChannelBroken.get()) {
                 speedMonitorThread.cancel();
+                closeControlChannelQuietly();
                 closeTransferConnectionsQuietly();
                 abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
-                try {
-                    if (ctChannel != null && ctChannel.isOpen()) {
-                        ctChannel.writeBoolean(true);
-                    }
-                } catch (IOException ignored) {
-                }
                 callback.onIncomplete();
                 return false;
             }
@@ -965,14 +980,9 @@ public abstract class HFXService {
                         Thread.currentThread().interrupt();
                     }
                     speedMonitorThread.cancel();
+                    closeControlChannelQuietly();
                     closeTransferConnectionsQuietly();
                     abortAndJoinTransferTasks(transferTasks, transferThreads, 1500L);
-                    try {
-                        if (ctChannel != null && ctChannel.isOpen()) {
-                            ctChannel.writeBoolean(true);
-                        }
-                    } catch (IOException ignored) {
-                    }
                     callback.onIncomplete();
                     return false;
                 }
@@ -993,6 +1003,7 @@ public abstract class HFXService {
                 }
                 return true;
             } catch (IOException e) {
+                closeControlChannelQuietly();
                 closeTransferConnectionsQuietly();
                 callback.onIncomplete();
                 return false;
@@ -1003,6 +1014,109 @@ public abstract class HFXService {
             this.activeWriteFileCall = null;
             this.activeTransferThreads = Collections.emptyList();
         }
+    }
+
+    private void awaitWriteFileTaskWithControlEofAwareness(FutureTask<Void> task, Thread writeThread,
+                                                           WriteFileCall writeFileCall, AtomicBoolean dataChannelBroken)
+            throws InterruptedException, ExecutionException {
+        DataByteChannel channel = this.ctChannel;
+        if (channel == null || !(channel.getOrigin() instanceof SocketChannel)) {
+            task.get();
+            return;
+        }
+        SocketChannel socket = (SocketChannel) channel.getOrigin();
+        Selector selector = null;
+        SelectionKey key = null;
+        try {
+            selector = Selector.open();
+            this.activeTransferControlSelector = selector;
+            socket.configureBlocking(false);
+            key = socket.register(selector, SelectionKey.OP_READ);
+            while (!task.isDone()) {
+                if (dataChannelBroken.get()) {
+                    writeFileCall.cancel();
+                    closeTransferConnectionsQuietly();
+                    closeControlChannelQuietly();
+                    break;
+                }
+                selector.select(50L);
+                if (task.isDone()) {
+                    break;
+                }
+                if (dataChannelBroken.get()) {
+                    writeFileCall.cancel();
+                    closeTransferConnectionsQuietly();
+                    closeControlChannelQuietly();
+                    break;
+                }
+                if (!channel.isOpen() || !socket.isOpen() || (key.isValid() && key.isReadable())) {
+                    if (task.isDone()) {
+                        break;
+                    }
+                    ByteBuffer probe = ByteBuffer.allocate(1);
+                    try {
+                        int count = socket.read(probe);
+                        if (count < 0) {
+                            dataChannelBroken.set(true);
+                            writeFileCall.cancel();
+                            closeTransferConnectionsQuietly();
+                            closeControlChannelQuietly();
+                            break;
+                        }
+                    } catch (IOException e) {
+                        dataChannelBroken.set(true);
+                        writeFileCall.cancel();
+                        closeTransferConnectionsQuietly();
+                        closeControlChannelQuietly();
+                        break;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            dataChannelBroken.set(true);
+            writeFileCall.cancel();
+            closeTransferConnectionsQuietly();
+            closeControlChannelQuietly();
+        } finally {
+            this.activeTransferControlSelector = null;
+            if (key != null) {
+                key.cancel();
+            }
+            if (selector != null) {
+                try {
+                    selector.selectNow();
+                } catch (IOException ignored) {
+                }
+                try {
+                    selector.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (socket.isOpen()) {
+                try {
+                    socket.configureBlocking(true);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        if (dataChannelBroken.get()) {
+            long writerJoinMs = Math.max(200L, Math.min(1500L, transferAbortTimeoutMs));
+            try {
+                task.get(writerJoinMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                writeThread.interrupt();
+                Thread.currentThread().interrupt();
+            } catch (TimeoutException | ExecutionException e) {
+                writeThread.interrupt();
+                try {
+                    writeThread.join(250L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return;
+        }
+        task.get();
     }
 
     private boolean readControlBooleanWithAbortAwareness(AtomicBoolean dataChannelBroken, long postAbortTimeoutMs)

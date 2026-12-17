@@ -197,7 +197,7 @@ public class WifiDropAndDisconnectRecoveryTest {
      * Subclass of {@link HFXClient} that routes the {@code wlan0} data rail through a local
      * {@link FaultyWifiProxy} while keeping the control channel and {@code USB_ADB} streams direct.
      */
-    private static final class ProxyRoutingClient extends HFXClient {
+    private static class ProxyRoutingClient extends HFXClient {
         private final int wifiProxyPort;
 
         ProxyRoutingClient(String host, int port, String homeDir, int wifiProxyPort) {
@@ -269,6 +269,130 @@ public class WifiDropAndDisconnectRecoveryTest {
     @Test
     public void testHalfOpenWifiDropOnReceiverConvergesBothSidesWithoutDeadlock() throws Exception {
         verifyWifiDropConvergence(false);
+    }
+
+    @Test
+    public void testDataRailBreakWhileWriterBlockedInDiskIoConvergesWithinBoundedTeardown() throws Exception {
+        File serverRoot = tempFolder.newFolder("srv_blocked_writer");
+        File clientRoot = tempFolder.newFolder("cli_blocked_writer");
+        File bigFile = new File(serverRoot, "video_8mb.bin");
+        writeRandomFile(bigFile, 8 * 1024 * 1024, 4242L);
+        CountDownLatch writerEnteredDiskIo = new CountDownLatch(1);
+        AtomicBoolean writerInterrupted = new AtomicBoolean(false);
+        List<Thread> blockedWriters = new CopyOnWriteArrayList<>();
+        LocalServer server = new LocalServer();
+        server.setPreferredBlockSize(256 * 1024);
+        server.setTransferAbortTimeoutMs(400L);
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        List<ServerNetInterface> rails = Arrays.asList(
+                new ServerNetInterface("USB_ADB", loopback, null, RailType.ADB, 2),
+                new ServerNetInterface("wlan0", loopback, null, RailType.WIFI, 1));
+        CountDownLatch listening = new CountDownLatch(1);
+        CountDownLatch serverConnected = new CountDownLatch(1);
+        ExecutorService exec = Executors.newCachedThreadPool();
+        try {
+            Future<?> srvFuture = exec.submit(() -> {
+                try {
+                    server.startServer(0, rails, 16, 16, new NoOpHandshakeCallback() {
+                        @Override public void onServerStarted() { listening.countDown(); }
+                        @Override public void onConnectSuccess() { serverConnected.countDown(); }
+                    });
+                } catch (IOException ignored) {
+                }
+            });
+            assertTrue("Server must start", awaitLatch(listening, 5, TimeUnit.SECONDS));
+            ProxyRoutingClient client = new ProxyRoutingClient("127.0.0.1", server.getBoundPort(),
+                    clientRoot.getAbsolutePath(), 0) {
+                @Override protected WriteFileCall createWriteFileCall(
+                        LinkedBlockingDeque<ByteBuffer> buffers, int dequeCount) {
+                    return new LocalWriteFileCall(buffers, dequeCount) {
+                        @Override protected OpenFileHandle openWritableFile(
+                                String path, long totalSize, boolean preallocate) throws Exception {
+                            blockedWriters.add(Thread.currentThread());
+                            writerEnteredDiskIo.countDown();
+                            try {
+                                new CountDownLatch(1).await();
+                            } catch (InterruptedException e) {
+                                writerInterrupted.set(true);
+                                throw e;
+                            }
+                            return super.openWritableFile(path, totalSize, preallocate);
+                        }
+                    };
+                }
+            };
+            try {
+                client.setTransferAbortTimeoutMs(400L);
+                assertTrue("Client connect must succeed", client.connect(new NoOpConnectCallback()));
+                assertTrue("Server connect must complete", awaitLatch(serverConnected, 5, TimeUnit.SECONDS));
+                int wifiIdx = findRailIndex(server.connections, "wlan0");
+                assertTrue("wlan0 connection must exist", wifiIdx >= 0);
+                try (ServerSocketChannel pairSrv = ServerSocketChannel.open()) {
+                    pairSrv.bind(new InetSocketAddress("127.0.0.1", 0));
+                    int pairPort = ((InetSocketAddress) pairSrv.getLocalAddress()).getPort();
+                    try (FaultyWifiProxy proxy = new FaultyWifiProxy(pairPort);
+                         SocketChannel clientWifi = SocketChannel.open(
+                                 new InetSocketAddress("127.0.0.1", proxy.getPort()));
+                         SocketChannel serverWifi = pairSrv.accept()) {
+                        assertTrue("Proxy must link both sides", proxy.awaitConnection(3000L));
+                        server.connections.get(wifiIdx).close();
+                        server.connections.set(wifiIdx, new TransferConnection(
+                                1, 0, "wlan0", RailType.WIFI, new top.weixiansen574.nio.DataByteChannel(serverWifi)));
+                        client.replaceRailConnection(wifiIdx, new TransferConnection(
+                                1, 0, "wlan0", RailType.WIFI, new top.weixiansen574.nio.DataByteChannel(clientWifi)));
+                        CountDownLatch clientIncomplete = new CountDownLatch(1);
+                        CountDownLatch clientLoopEnded = new CountDownLatch(1);
+                        Future<?> clientLoop = exec.submit(() -> {
+                            try {
+                                client.start(new NoOpClientCallback() {
+                                    @Override public void onIncomplete() { clientIncomplete.countDown(); }
+                                });
+                            } finally {
+                                clientLoopEnded.countDown();
+                            }
+                            return null;
+                        });
+                        AtomicBoolean serverIncomplete = new AtomicBoolean(false);
+                        Future<Boolean> transferFuture = exec.submit(() -> server.sendFilesToRemote(
+                                Collections.singletonList(new RemoteFile(bigFile)),
+                                new Directory(serverRoot.getAbsolutePath(), Directory.getCurrentFileSystem()),
+                                new Directory(clientRoot.getAbsolutePath(), Directory.getCurrentFileSystem()),
+                                new NoOpTransferCallback() {
+                                    @Override public void onIncomplete() { serverIncomplete.set(true); }
+                                }));
+                        assertTrue("Writer must enter disk I/O", writerEnteredDiskIo.await(5, TimeUnit.SECONDS));
+                        assertTrue("Control must remain open before the data fault", client.ctChannel.isOpen());
+                        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3500L);
+                        proxy.breakOneSideKeepOtherHalfOpen(false);
+                        Boolean keepAlive = awaitFuture(transferFuture,
+                                Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                        assertFalse("Broken Wi-Fi transfer must return keepAlive=false", keepAlive);
+                        assertTrue("Server must report onIncomplete()", serverIncomplete.get());
+                        assertTrue("Client must report onIncomplete() within 3.5s", clientIncomplete.await(
+                                Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS));
+                        assertTrue("Client loop must end within 3.5s", clientLoopEnded.await(
+                                Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS));
+                        assertTrue("Both sides must converge in less than 3.5s", System.nanoTime() < deadline);
+                        assertTrue("Blocked disk writer must be interrupted", writerInterrupted.get());
+                        awaitFuture(clientLoop, 3, TimeUnit.SECONDS);
+                        awaitFuture(srvFuture, 3, TimeUnit.SECONDS);
+                    }
+                }
+            } finally {
+                for (Thread writer : blockedWriters) {
+                    writer.interrupt();
+                }
+                client.closeAllConnections();
+                HFXClient.closeQuietly(client.ctChannel);
+                for (Thread writer : blockedWriters) {
+                    writer.join(250L);
+                }
+            }
+        } finally {
+            server.close();
+            exec.shutdownNow();
+            assertTrue("Test workers must stop", awaitExecutor(exec, 3, TimeUnit.SECONDS));
+        }
     }
 
     private void verifyWifiDropConvergence(boolean breakSenderSideWifi) throws Exception {
@@ -628,7 +752,7 @@ public class WifiDropAndDisconnectRecoveryTest {
         }
     }
 
-    private static final class LocalWriteFileCall extends WriteFileCall {
+    private static class LocalWriteFileCall extends WriteFileCall {
         LocalWriteFileCall(LinkedBlockingDeque<ByteBuffer> buffers, int dequeCount) {
             super(buffers, dequeCount);
         }

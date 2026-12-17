@@ -210,6 +210,7 @@ public class ProtocolV4LoopbackTest {
 
         final CountDownLatch serverListening = new CountDownLatch(1);
         final CountDownLatch serverConnected = new CountDownLatch(1);
+        final CountDownLatch authFailureCallback = new CountDownLatch(1);
         final AtomicInteger authFailures = new AtomicInteger();
         final AtomicInteger acceptedStreams = new AtomicInteger();
 
@@ -219,7 +220,10 @@ public class ProtocolV4LoopbackTest {
                 server.startServer(0, rails, 16, 16, new ServerHandshakeCallback() {
                     @Override public void onBindFailed(int port) {}
                     @Override public void onServerStarted() { serverListening.countDown(); }
-                    @Override public void onAuthFailed(String clientId, String reason) { authFailures.incrementAndGet(); }
+                    @Override public void onAuthFailed(String clientId, String reason) {
+                        authFailures.incrementAndGet();
+                        authFailureCallback.countDown();
+                    }
                     @Override public void onRailAccepted(String name, int railId, int streamIndex, int streamCount) {
                         acceptedStreams.incrementAndGet();
                     }
@@ -245,6 +249,7 @@ public class ProtocolV4LoopbackTest {
             @Override public void onAuthFailed(String reason) { authRejected.set(true); }
         }));
         assertTrue("Server must reject wrong HMAC", authRejected.get());
+        assertTrue("Server auth failure callback did not run", authFailureCallback.await(5, TimeUnit.SECONDS));
         assertEquals(1, authFailures.get());
 
         // 2) Valid trusted client requesting 4 ADB streams + 2 ncm0 streams = 6 concurrent streams!
