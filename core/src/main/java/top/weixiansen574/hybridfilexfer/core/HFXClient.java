@@ -869,6 +869,10 @@ public abstract class HFXClient extends HFXService {
                     try {
                         ctChannel.writeShort(ControllerIdentifiers.SHUTDOWN);
                     } catch (IOException ignored) {
+                    } finally {
+                        // Do not resume the command reader after SHUTDOWN: the peer may
+                        // immediately close the channel without sending another command.
+                        stopControlLoop();
                     }
                     return null;
                 }

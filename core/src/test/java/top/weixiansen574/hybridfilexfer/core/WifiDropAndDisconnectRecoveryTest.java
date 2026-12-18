@@ -621,6 +621,42 @@ public class WifiDropAndDisconnectRecoveryTest {
         }
     }
 
+    @Test(timeout = 5000)
+    public void testGracefulShutdownStopsLoopBeforeReturningControlToReader() throws Exception {
+        CountDownLatch ready = new CountDownLatch(1);
+        AtomicBoolean stoppedBeforeUnlock = new AtomicBoolean();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (ServerSocketChannel listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (SocketChannel local = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel peer = listener.accept()) {
+                ProxyRoutingClient client = new ProxyRoutingClient("127.0.0.1", 0, tempFolder.getRoot().getPath(), 0) {
+                    @Override protected boolean tryExecuteWithControlLock(ControlAction<Void> action, long timeoutMs) {
+                        return super.tryExecuteWithControlLock(() -> {
+                            action.run();
+                            stoppedBeforeUnlock.set(!isControlLoopRunning());
+                            return null;
+                        }, timeoutMs);
+                    }
+                };
+                client.ctChannel = new top.weixiansen574.nio.DataByteChannel(local);
+                Future<?> reader = executor.submit(() -> {
+                    client.start(new NoOpClientCallback(), ready::countDown);
+                    return null;
+                });
+                assertTrue(awaitLatch(ready, 2, TimeUnit.SECONDS));
+                client.disconnectGracefully();
+                assertTrue("Peer EOF must not race a resumed command read", stoppedBeforeUnlock.get());
+                org.junit.Assert.assertEquals(ControllerIdentifiers.SHUTDOWN,
+                        new top.weixiansen574.nio.DataByteChannel(peer).readShort());
+                awaitFuture(reader, 1, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+            assertTrue(awaitExecutor(executor, 1, TimeUnit.SECONDS));
+        }
+    }
+
     @Test(timeout = 20000)
     public void testV45BlackholedHandshakeKeepsControlWithSurvivingRail() throws Exception {
         verifyBlackholedHandshakeAndBoundedTeardown(true);
