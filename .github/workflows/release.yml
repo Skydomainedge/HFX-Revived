@@ -34,9 +34,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify-gate-linux:
+  verify-metadata:
     timeout-minutes: 35
-    name: Release Gate / Linux Full Clean Verify
+    name: Release Gate / Metadata
     runs-on: ubuntu-latest
     outputs:
       version_tag: ${{ steps.meta.outputs.version_tag }}
@@ -101,109 +101,37 @@ jobs:
 
           echo "Release metadata resolved: tag=${version_tag}, prerelease=${is_prerelease}, dry_run=${is_dry_run}, draft=${is_draft}"
 
-      - name: Validate Gradle Wrapper Checksum
-        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
-
-      - name: Static Supply-Chain, Format & Architecture Red-Line Audit
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/check_format_and_governance.py
-          python3 scripts/verify_m0a_licenses.py
-
-      - name: Setup Java 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
-        with:
-          cache-disabled: true
-
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
-        with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 cmake;3.22.1 ndk;27.3.13750724'
-
-      - name: Full Clean Build & All Unit Tests (Linux)
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x ./gradlew
-          ./gradlew clean :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar :android:testDebugUnitTest :android:assembleDebug --no-daemon
-          python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
+  verify-gate-linux:
+    name: Release Gate / Linux Full Clean Verify
+    needs: verify-metadata
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: linux
+      mode: full
 
   verify-gate-windows:
-    timeout-minutes: 35
     name: Release Gate / Windows Full Clean Verify
-    runs-on: windows-latest
-    steps:
-      - name: Checkout Clean Source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Setup Java 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
-        with:
-          cache-disabled: true
-
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Clean Build & Test PC Modules on Windows
-        shell: pwsh
-        run: |
-          .\gradlew.bat clean :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar --no-daemon
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Clean Build, Format-Check & Self-Verify Win11 Launcher (0-Warn + Style + Toast XML + Job Object)
-        shell: pwsh
-        run: |
-          dotnet build HybridFileXferLauncher\HybridFileXferLauncher.csproj -c Release -warnaserror
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet format style HybridFileXferLauncher\HybridFileXferLauncher.csproj --verify-no-changes --no-restore --severity warn --verbosity minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet format analyzers HybridFileXferLauncher\HybridFileXferLauncher.csproj --verify-no-changes --no-restore --severity warn --verbosity minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = ".\HybridFileXferLauncher\bin\Release\net8.0-windows10.0.19041.0\HybridFileXferLauncher.exe"
-          & $exe --verify-toast-xml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe --verify-job-object
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Stage Verified Win11 Launcher Binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: verified-win11-launcher
-          path: HybridFileXferLauncher/bin/Release/net8.0-windows10.0.19041.0/**
-          retention-days: 1
+    needs: verify-metadata
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: windows
+      mode: full
 
   verify-gate:
     timeout-minutes: 35
     name: Release Gate / Verify Gate
-    needs: [verify-gate-linux, verify-gate-windows]
+    needs: [verify-metadata, verify-gate-linux, verify-gate-windows]
     runs-on: ubuntu-latest
     outputs:
-      version_tag: ${{ needs.verify-gate-linux.outputs.version_tag }}
-      is_prerelease: ${{ needs.verify-gate-linux.outputs.is_prerelease }}
-      is_dry_run: ${{ needs.verify-gate-linux.outputs.is_dry_run }}
-      is_draft: ${{ needs.verify-gate-linux.outputs.is_draft }}
+      version_tag: ${{ needs.verify-metadata.outputs.version_tag }}
+      is_prerelease: ${{ needs.verify-metadata.outputs.is_prerelease }}
+      is_dry_run: ${{ needs.verify-metadata.outputs.is_dry_run }}
+      is_draft: ${{ needs.verify-metadata.outputs.is_draft }}
     steps:
       - name: Confirm Verification Gate Passed
         shell: bash
         env:
-          VERSION_TAG: ${{ needs.verify-gate-linux.outputs.version_tag }}
+          VERSION_TAG: ${{ needs.verify-metadata.outputs.version_tag }}
         run: |
           echo "Both Linux and Windows clean-room verification gates passed for ${VERSION_TAG}."
 
@@ -214,6 +142,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout Clean Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -371,6 +301,27 @@ jobs:
               "HFX-Revived-${VERSION_TAG}-pc-win-x64.zip" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
+
+      - name: Validate Final Provenance Subjects
+        if: ${{ needs.verify-gate.outputs.is_dry_run != 'true' }}
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.verify-gate.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          test -s "release-dist/HFX-Revived-${VERSION_TAG}-android.apk"
+          test -s "release-dist/HFX-Revived-${VERSION_TAG}-pc-win-x64.zip"
+          test -s release-dist/SHA256SUMS.txt
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Attest Final Release Assets
+        if: ${{ needs.verify-gate.outputs.is_dry_run != 'true' }}
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-android.apk
+            release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-pc-win-x64.zip
+            release-dist/SHA256SUMS.txt
 
       - name: Render Standardized Release Notes From Template
         shell: bash

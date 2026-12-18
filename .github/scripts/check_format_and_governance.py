@@ -146,6 +146,10 @@ def check_yaml_and_workflows() -> None:
 
 def check_workflow_supply_chain_and_scripts(wf: Path, lines: list[str]) -> None:
     check_workflow_timeouts_credentials_and_sdk(wf, lines)
+    if wf.name == "ci.yml":
+        text = "\n".join(lines)
+        if "emit_ci_diagnostics.py" not in text or "ci-diagnostics-" not in text:
+            fail("ci.yml: diagnostic emitter and ci-diagnostics artifact uploads are required")
     # 1. Version pinning on all third-party actions
     for idx, line in enumerate(lines, 1):
         m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
@@ -221,10 +225,22 @@ def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> N
         return
     jobs = lines[jobs_start + 1:]
     for job, body in blocks(r"^  ([\w-]+):\s*$", jobs):
+        calls = [line.partition(":")[2].strip() for line in body if line.startswith("    uses:")]
+        if calls:
+            target = REPO_ROOT / calls[0].removeprefix("./")
+            if calls != ["./.github/workflows/_reusable-verify.yml"] or not target.is_file():
+                fail(f"{rel(wf)}: job {job} must resolve to the checked local verification workflow")
+            elif "  workflow_call:" not in target.read_text(encoding="utf-8"):
+                fail(f"{rel(wf)}: job {job} target must declare workflow_call")
+            if any(line.startswith(("    timeout-minutes:", "    runs-on:", "    steps:", "    secrets:")) for line in body):
+                fail(f"{rel(wf)}: job {job} local call contains invalid execution keys or secrets")
+            continue
         timeouts = [line.partition(":")[2].split("#", 1)[0].strip()
                     for line in body if line.startswith("    timeout-minutes:")]
-        if len(timeouts) != 1 or not re.fullmatch(r"[1-9]\d*|\$\{\{.+\}\}", timeouts[0]):
-            fail(f"{rel(wf)}: job {job} must specify a positive timeout-minutes or expression")
+        # Only positive integer literals are statically proven; arbitrary input,
+        # boolean and arithmetic expressions can resolve to zero or invalid values.
+        if len(timeouts) != 1 or not re.fullmatch(r"[1-9]\d*|\$\{\{\s*[1-9]\d*\s*\}\}", timeouts[0]):
+            fail(f"{rel(wf)}: job {job} must specify a proven positive timeout-minutes")
 
     catalog = (REPO_ROOT / "gradle/libs.versions.toml").read_text(encoding="utf-8")
     versions = {}
@@ -255,13 +271,140 @@ def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> N
                     inputs[match.group(1)] = match.group(2).strip("'\"")
         if uses.startswith("actions/checkout@") and inputs.get("persist-credentials") != "false":
             fail(f"{rel(wf)}: every actions/checkout must specify persist-credentials: false")
-        if uses.startswith("android-actions/setup-android@") and wf.name in ("ci.yml", "release.yml"):
+        if uses.startswith("android-actions/setup-android@") :
             android_steps += 1
             actual = set(inputs.get("packages", "").split())
             if actual != expected:
                 fail(f"{rel(wf)}: Android SDK packages must match catalog: {sorted(expected)}; got {sorted(actual)}")
-    if wf.name in ("ci.yml", "release.yml") and not android_steps:
+    if wf.name in ("_reusable-verify.yml", "release.yml") and not android_steps:
         fail(f"{rel(wf)}: missing explicit Android SDK setup packages")
+
+
+
+def workflow_jobs(text: str) -> dict[str, str]:
+    """Read our fixed two-space job schema without a YAML dependency."""
+    body = text.partition("\njobs:\n")[2]
+    matches = list(re.finditer(r"(?m)^  ([\w-]+):\s*$", body))
+    return {m.group(1): body[m.end():matches[i + 1].start() if i + 1 < len(matches) else len(body)]
+            for i, m in enumerate(matches)}
+
+
+def workflow_steps(job: str) -> list[str]:
+    return re.split(r"(?m)^      - ", job)[1:]
+
+
+def workflow_contract_errors(workflows: dict[str, str]) -> list[str]:
+    """Validate execution-site and cross-file verification contracts offline."""
+    issues: list[str] = []
+
+    def need(condition: bool, message: str) -> None:
+        if not condition:
+            issues.append(message)
+
+    ci = workflow_jobs(workflows.get("ci.yml", ""))
+    release = workflow_jobs(workflows.get("release.yml", ""))
+    shared = workflow_jobs(workflows.get("_reusable-verify.yml", ""))
+    for filename, text in workflows.items():
+        need(not re.search(r"(?m)^  [\w-]+: write$", text), f"{filename}: global write grant forbidden")
+        for job_id, body in workflow_jobs(text).items():
+            grants = re.findall(r"(?m)^      (contents|id-token|attestations): write$", body)
+            need(not grants or (filename == "release.yml" and job_id == "build-and-publish"
+                                and set(grants) <= {"contents", "id-token", "attestations"}),
+                 f"{filename}/{job_id}: unsafe write grant")
+    for name in ("module-build-test", "windows-verify"):
+        need("uses: ./.github/workflows/_reusable-verify.yml" in ci.get(name, ""), f"CI {name}: missing local call")
+    for name, target in (("verify-gate-linux", "linux"), ("verify-gate-windows", "windows")):
+        body = release.get(name, "")
+        need(all(t in body for t in ("uses: ./.github/workflows/_reusable-verify.yml", f"target: {target}",
+                                    "mode: full", "needs: verify-metadata")), f"release {name}: full call missing")
+        # Omission uses workflow_call's typed true default. Overrides must stay true.
+        if target == "windows":
+            overrides = re.findall(r"(?m)^      run-pc-tests:\s*([^\n]+)$", body)
+            default_true = re.search(
+                r"(?m)^      run-pc-tests:\n        type: boolean\n        default: true$",
+                workflows.get("_reusable-verify.yml", ""))
+            need(overrides == ["true"] or (not overrides and bool(default_true)),
+                 "release: Windows full PC tests must be enabled")
+    gate = release.get("verify-gate", "")
+    need("needs: [verify-metadata, verify-gate-linux, verify-gate-windows]" in gate and "    if:" not in gate,
+         "release: successful verification prerequisites required")
+    for key in ("version_tag", "is_prerelease", "is_dry_run", "is_draft"):
+        need(f"{key}: ${{{{ needs.verify-metadata.outputs.{key} }}}}" in gate, f"release: missing metadata {key}")
+    need("needs: [changes, lint-and-audit, module-build-test, windows-verify]" in ci.get("ci-gate", "")
+         and "if: always()" in ci.get("ci-gate", ""), "CI: fail-closed gate dependencies missing")
+    gate_body = ci.get("ci-gate", "")
+    # Keep the executable outcome checks fail-closed, including legitimate docs skips.
+    required_checks = (
+        'if [[ "${RES_CHANGES}" != "success" ]]; then',
+        'if [[ "${RES_AUDIT}" != "success" ]]; then',
+        'if [[ "${RES_MODULES}" != "success" ]]; then',
+        'if [[ "${RES_WINDOWS}" != "success" ]]; then',
+    )
+    for check in required_checks:
+        section = gate_body.partition(check)[2].partition('          fi')[0]
+        need(bool(section) and 'failed=true' in section, "CI: gate failure propagation check missing")
+    need(bool(re.search(r'if \[\[ "\$\{failed\}" == "true" \]\]; then\s+exit 1\s+fi', gate_body)),
+         "CI: gate failure propagation exit missing")
+    need("merge_group:" in workflows.get("ci.yml", ""), "CI: merge queue trigger missing")
+    need("python3 -m unittest discover -s .github/scripts" in ci.get("lint-and-audit", ""), "CI: offline tests missing")
+    need(set(shared) == {"linux", "windows"}, "shared: Linux and Windows executable jobs required")
+    for name, body in shared.items():
+        need("continue-on-error:" not in body, f"shared/{name}: failure propagation must not be ignored")
+        need("runs-on: " + ("windows-latest" if name == "windows" else "ubuntu-latest") in body,
+             f"shared/{name}: runner must be fixed")
+        need("cache-disabled: ${{ inputs.mode == 'full' }}" in body, f"shared/{name}: release cache must be disabled")
+        need("cache-read-only: ${{ inputs.mode == 'full' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/ci-build') }}" in body,
+             f"shared/{name}: cache trust boundary missing")
+    for name, body in (("lint", ci.get("lint-and-audit", "")), *shared.items()):
+        steps = workflow_steps(body)
+        emit = [t for t in steps if t.startswith("name: Emit CI Diagnostics\n")]
+        upload = [t for t in steps if t.startswith("name: Upload CI Diagnostics\n")]
+        need(len(emit) == len(upload) == 1 and "if: always()" in emit[0] and "if: always()" in upload[0]
+             and "emit_ci_diagnostics.py" in emit[0] and "ci-diagnostics-" in upload[0], f"{name}: diagnostics must run always")
+        if emit:
+            for step_id in re.findall(r"(?m)^        id: ([\w-]+)$", body):
+                if step_id != "diagnostics":
+                    need(f"steps.{step_id}.outcome" in emit[0], f"{name}: missing telemetry {step_id}")
+    linux, windows = shared.get("linux", ""), shared.get("windows", "")
+    need(all(t in linux for t in ("full)", "./gradlew clean :core:test", ":android:assembleDebug",
+                                 "verify_m0a_licenses.py", "wrapper-validation@")), "Linux: full verification missing")
+    for token in (".\\gradlew.bat clean", "dotnet clean", "verify_life01_windows.ps1", "ParseFile(",
+                  "--verify-toast-xml", "--verify-job-object", "dotnet format style", "dotnet format analyzers"):
+        need(token in windows, f"Windows: missing {token}")
+    engine = next((t for t in workflow_steps(windows) if "id: engine_jar\n" in t), "")
+    need(bool(engine) and "        if:" not in engine and ":pc-engine:shadowJar" in engine, "Windows: unconditional engine JAR required")
+    pc = next((t for t in workflow_steps(windows) if "id: windows_tests\n" in t), "")
+    need("if: ${{ inputs.run-pc-tests }}" in pc, "Windows: selective PC tests lost")
+    publish = release.get("build-and-publish", "")
+    need("verified-win11-launcher" in windows and "verified-win11-launcher" in publish, "release: verified launcher contract missing")
+    need("needs: verify-gate" in publish, "release: publisher gate missing")
+    for grant in ("contents", "id-token", "attestations"):
+        need(f"      {grant}: write" in publish, f"release: missing {grant} permission")
+    steps = workflow_steps(publish)
+    attest = [t for t in steps if "uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a" in t]
+    publication = [t for t in steps if "uses: softprops/action-gh-release@" in t]
+    need(len(attest) == len(publication) == 1, "release: one pinned attestation and publication required")
+    if attest and publication:
+        for subject in ("release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-android.apk",
+                        "release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-pc-win-x64.zip", "release-dist/SHA256SUMS.txt"):
+            need(subject in attest[0], f"release: missing provenance subject {subject}")
+        for step in (attest[0], publication[0]):
+            need("if: ${{ needs.verify-gate.outputs.is_dry_run != 'true' }}" in step, "release: dry-run must skip external publication")
+        need(publish.index("Package PC Win-x64") < publish.index(attest[0]) < publish.index(publication[0]), "release: provenance order incorrect")
+        need("continue-on-error:" not in publish, "release: provenance must fail closed")
+    score = workflows.get("scorecard.yml", "")
+    need("cron: '17 3 * * 1'" in score and "pull_request" not in score, "Scorecard: weekly schedule without PR required")
+    need("ossf/scorecard-action@4eaacf0543bb3f2c246792bd56e8cdeffafb205a" in score and "publish_results: false" in score,
+         "Scorecard: pinned private report required")
+    need("contents: read" in score and not re.search(r"\bwrite\b|secrets\.|token:", score), "Scorecard: read-only token without PAT required")
+    need("retention-days: 7" in score and "path: scorecard-results.sarif" in score, "Scorecard: bounded artifact required")
+    return issues
+
+
+def check_workflow_contracts() -> None:
+    workflows = {p.name: p.read_text(encoding="utf-8") for p in (REPO_ROOT / ".github/workflows").glob("*.yml")}
+    for issue in workflow_contract_errors(workflows):
+        fail(issue)
 
 
 def check_repo_hygiene_and_decoupling() -> None:
@@ -534,6 +677,23 @@ def check_pr_diff_ratchet(base_ref: str) -> None:
         ok(f"Diff-ratchet strict format check passed ({checked} touched source/doc files vs {base_ref})")
 
 
+def check_github_python_scripts() -> None:
+    scripts = REPO_ROOT / ".github" / "scripts"
+    for path in sorted(scripts.glob("*.py")):
+        try:
+            raw = path.read_bytes()
+            if raw.startswith(b"\xef\xbb\xbf"):
+                fail(f"{rel(path)}: UTF-8 BOM is forbidden")
+            text = raw.decode("utf-8")
+            if b"\r" in raw:
+                fail(f"{rel(path)}: CRLF line endings are forbidden")
+            if raw and not raw.endswith(b"\n"):
+                fail(f"{rel(path)}: missing final newline")
+            compile(text, str(path), "exec")
+        except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+            fail(f"{rel(path)}: Python source validation failed: {exc}")
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="HFX-Revived Format & Governance Checker")
     parser.add_argument(
@@ -548,6 +708,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     check_yaml_and_workflows()
+    check_workflow_contracts()
+    check_github_python_scripts()
     check_repo_hygiene_and_decoupling()
     check_release_templates()
     check_strict_baseline_formatting()
