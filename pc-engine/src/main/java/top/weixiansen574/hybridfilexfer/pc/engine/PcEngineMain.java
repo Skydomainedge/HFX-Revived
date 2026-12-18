@@ -2,6 +2,7 @@ package top.weixiansen574.hybridfilexfer.pc.engine;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.UUID;
 
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcDtos;
@@ -88,6 +89,13 @@ public final class PcEngineMain {
         }
     }
 
+    // Hosted LIFE-01 VMs may only have virtual NICs excluded by normal discovery.
+    static void configureLifecyclePairing(PcEngineRuntime.EngineConfig cfg, String optIn) {
+        if ("1".equals(optIn)) {
+            cfg.overrideQrCandidateIps = Collections.singletonList("127.0.0.1");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         EngineArgs parsed = EngineArgs.parse(args);
 
@@ -113,6 +121,7 @@ public final class PcEngineMain {
         cfg.enableMdns = !parsed.disableMdns;
         cfg.trustedPeersPath = parsed.trustedPeersPath;
         cfg.qrTempDir = parsed.qrTempDir;
+        configureLifecyclePairing(cfg, System.getenv("HFX_LIFE01_LOOPBACK_QR"));
 
         int exitCode = 0;
         try (PcEngineRuntime runtime = new PcEngineRuntime(cfg)) {
@@ -128,6 +137,19 @@ public final class PcEngineMain {
                 try (LocalSocketIpcTransport transport = new LocalSocketIpcTransport(
                         dispatcher, parsed.ipcMode, token, parsed.ipcInfoPath)) {
                     transport.start();
+                    Thread stdinWatcher = new Thread(() -> {
+                        try {
+                            while (System.in.read() != -1) {
+                                // A launcher can keep the engine alive by retaining its stdin pipe.
+                            }
+                        } catch (java.io.IOException ignored) {
+                            // Broken parent pipe has the same lifetime semantics as EOF.
+                        }
+                        runtime.shutdown();
+                        transport.close();
+                    }, "hfx-ipc-stdin-watch");
+                    stdinWatcher.setDaemon(true);
+                    stdinWatcher.start();
                     transport.awaitTermination();
                 }
             }
@@ -136,11 +158,10 @@ public final class PcEngineMain {
             exitCode = 1;
         }
 
-        // P0-BUG-01: org.jmdns:jmdns:3.5.9 leaks non-daemon threads (State.Timer / pool-*-thread-1)
-        // after jmdns.close(), hanging DestroyJavaVM indefinitely. Explicit System.exit after
-        // graceful PcEngineRuntime.close() guarantees deterministic JVM termination and zero JAR locks.
         System.out.flush();
         System.err.flush();
-        System.exit(exitCode);
+        if (exitCode != 0) {
+            System.exit(exitCode);
+        }
     }
 }

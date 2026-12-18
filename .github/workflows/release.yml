@@ -1,0 +1,375 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'Version tag to verify/package (SemVer: vX.Y.Z or vX.Y.Z-prerelease)'
+        required: true
+        default: 'v0.0.0-dryrun'
+        type: string
+      dry_run:
+        description: 'Dry-run mode (full verify, build & SHA256SUMS only; do not publish GitHub Release)'
+        required: true
+        default: true
+        type: boolean
+      publish_mode:
+        description: 'Release visibility when dry_run=false (draft recommended for manual review)'
+        required: true
+        default: 'draft'
+        type: choice
+        options:
+          - draft
+          - published
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.version_tag || 'tag' }}
+  cancel-in-progress: false
+
+jobs:
+  verify-metadata:
+    timeout-minutes: 35
+    name: Release Gate / Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_dry_run: ${{ steps.meta.outputs.is_dry_run }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+    steps:
+      - name: Checkout Clean Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve & Validate Release Metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.version_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_FULL}" == "refs/tags/${REF_NAME}" ]]; then
+            version_tag="${REF_NAME}"
+            is_dry_run="false"
+            is_draft="true"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            version_tag="${INPUT_TAG}"
+            is_dry_run="${INPUT_DRY_RUN}"
+            if [[ "${is_dry_run}" != "true" && "${REF_FULL}" != "refs/heads/main" ]]; then
+              echo "::error::Release publication via workflow_dispatch requires refs/heads/main."
+              exit 1
+            fi
+            if [[ "${INPUT_PUBLISH_MODE}" == "published" ]]; then
+              is_draft="false"
+            else
+              is_draft="true"
+            fi
+          else
+            echo "::error::Expected a release tag or manual dispatch."
+            exit 1
+          fi
+
+          if [[ ! "${version_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer tag '${version_tag}'. Expected vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
+
+          if [[ "${version_tag}" == *-* ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          {
+            echo "version_tag=${version_tag}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "is_dry_run=${is_dry_run}"
+            echo "is_draft=${is_draft}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Release metadata resolved: tag=${version_tag}, prerelease=${is_prerelease}, dry_run=${is_dry_run}, draft=${is_draft}"
+
+  verify-gate-linux:
+    name: Release Gate / Linux Full Clean Verify
+    needs: verify-metadata
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: linux
+      mode: full
+
+  verify-gate-windows:
+    name: Release Gate / Windows Full Clean Verify
+    needs: verify-metadata
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: windows
+      mode: full
+
+  verify-gate:
+    timeout-minutes: 35
+    name: Release Gate / Verify Gate
+    needs: [verify-metadata, verify-gate-linux, verify-gate-windows]
+    runs-on: ubuntu-latest
+    outputs:
+      version_tag: ${{ needs.verify-metadata.outputs.version_tag }}
+      is_prerelease: ${{ needs.verify-metadata.outputs.is_prerelease }}
+      is_dry_run: ${{ needs.verify-metadata.outputs.is_dry_run }}
+      is_draft: ${{ needs.verify-metadata.outputs.is_draft }}
+    steps:
+      - name: Confirm Verification Gate Passed
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.verify-metadata.outputs.version_tag }}
+        run: |
+          echo "Both Linux and Windows clean-room verification gates passed for ${VERSION_TAG}."
+
+  package:
+    name: Release / Package Verified Assets
+    needs: verify-gate
+    uses: ./.github/workflows/_reusable-package.yml
+    permissions:
+      contents: read
+    with:
+      version_tag: ${{ needs.verify-gate.outputs.version_tag }}
+      is_prerelease: ${{ needs.verify-gate.outputs.is_prerelease == 'true' }}
+      is_dry_run: ${{ needs.verify-gate.outputs.is_dry_run == 'true' }}
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+  build-and-publish:
+    timeout-minutes: 35
+    name: Release / Build & Publish
+    needs: [verify-gate, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout Clean Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download Verified Assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-package
+          path: release-dist
+
+      - name: Validate Final Provenance Subjects
+        if: ${{ needs.verify-gate.outputs.is_dry_run == 'false' }}
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.verify-gate.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          cd release-dist
+          apk="HFX-Revived-${VERSION_TAG}-android.apk"
+          zip="HFX-Revived-${VERSION_TAG}-pc-win-x64.zip"
+          test -s "${apk}"
+          test -s "${zip}"
+          test -s SHA256SUMS.txt
+          sha256sum --text "${apk}" "${zip}" | cmp - SHA256SUMS.txt
+
+      - name: Attest Final Release Assets
+        if: ${{ needs.verify-gate.outputs.is_dry_run == 'false' }}
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-android.apk
+            release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-pc-win-x64.zip
+            release-dist/SHA256SUMS.txt
+
+      - name: Render Standardized Release Notes From Template
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.verify-gate.outputs.version_tag }}
+          IS_PRERELEASE: ${{ needs.verify-gate.outputs.is_prerelease }}
+          APK_SIGNING_MODE: ${{ needs.package.outputs.apk_signing_mode }}
+          IS_DRY_RUN: ${{ needs.verify-gate.outputs.is_dry_run }}
+          IS_DRAFT: ${{ needs.verify-gate.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import os
+          import re
+          from pathlib import Path
+
+          version_tag = os.environ["VERSION_TAG"]
+          is_prerelease = os.environ["IS_PRERELEASE"] == "true"
+          apk_signing_mode = os.environ["APK_SIGNING_MODE"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+
+          template_path = Path(
+              ".github/RELEASE_TEMPLATES/PRERELEASE_TEMPLATE.md"
+              if is_prerelease
+              else ".github/RELEASE_TEMPLATES/RELEASE_TEMPLATE.md"
+          )
+          if not template_path.is_file():
+              raise SystemExit(f"Missing required release template: {template_path}")
+
+          proto_src = Path(
+              "core/src/main/java/top/weixiansen574/hybridfilexfer/core/protocol/ProtocolConstants.java"
+          ).read_text(encoding="utf-8")
+          m_proto = re.search(r"VERSION_CODE\s*=\s*(\d+)\s*;", proto_src)
+          m_eng = re.search(r'ENGINE_VERSION\s*=\s*"([^"]+)"\s*;', proto_src)
+          protocol_version = m_proto.group(1) if m_proto else "unknown"
+          engine_version = m_eng.group(1) if m_eng else "unknown"
+
+          if not is_prerelease:
+              channel = "stable"
+          else:
+              suffix = version_tag.split("-", 1)[1].lower()
+              if suffix.startswith("alpha"):
+                  channel = "alpha"
+              elif suffix.startswith("beta"):
+                  channel = "beta"
+              elif suffix.startswith("rc"):
+                  channel = "rc"
+              else:
+                  channel = "preview"
+
+          dist_dir = Path("release-dist")
+          apk_name = f"HFX-Revived-{version_tag}-android.apk"
+          zip_name = f"HFX-Revived-{version_tag}-pc-win-x64.zip"
+          apk_path = dist_dir / apk_name
+          zip_path = dist_dir / zip_name
+          sums_path = dist_dir / "SHA256SUMS.txt"
+
+          def fmt_size(p: Path) -> str:
+              size = p.stat().st_size
+              if size >= 1024 * 1024:
+                  return f"{size / (1024 * 1024):.2f} MiB ({size:,} B)"
+              return f"{size / 1024:.1f} KiB ({size:,} B)"
+
+          def sha256_file(p: Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          if apk_signing_mode == "signed-release":
+              apk_signing_badge = "`Signed Release APK` (`apksigner verify` passed)"
+              apk_signing_notice = ""
+          else:
+              apk_signing_badge = "`Debug Preview APK` (no release keystore configured)"
+              apk_signing_notice = (
+                  "> [!NOTE]\n"
+                  "> **Debug 签名预览版**：本预发布包在尚未配置 `ANDROID_KEYSTORE_*` Secrets 时由云端 CI 显式回退产出 Debug APK，仅供测试验证；"
+                  "正式稳定版 (`vX.Y.Z`) 强门禁要求正式 Release 签名密钥。"
+              )
+
+          highlights_file = Path("docs/releases") / f"{version_tag}.md"
+          if highlights_file.is_file():
+              raw_hl = highlights_file.read_text(encoding="utf-8")
+              raw_hl = re.sub(r"^\s*<!--.*?-->\s*", "", raw_hl, flags=re.S).strip()
+              highlights = raw_hl or "- See auto-generated changelog below."
+          elif is_prerelease:
+              highlights = (
+                  "<!-- TODO(maintainer): Fill concise highlights before publishing Draft Release, "
+                  f"or commit docs/releases/{version_tag}.md prior to tagging -->\n"
+                  "- **Core / Transport**: _Summarize key fixes or experiments in this preview._\n"
+                  "- **Verification Focus**: _List target scenarios/hardware rails to validate._\n"
+                  "- **Known Limitations**: _Document any non-blocking preview caveats._"
+              )
+          else:
+              highlights = (
+                  "<!-- TODO(maintainer): Fill concise release highlights before publishing Draft Release, "
+                  f"or commit docs/releases/{version_tag}.md prior to tagging -->\n"
+                  "- **Breaking Changes / Migration**: _None (or detail migration steps)._\n"
+                  "- **Core / Engine Highlights**: _Summarize major changes since previous stable release._\n"
+                  "- **Desktop & Android**: _Summarize Launcher, CLI, and Android app updates._"
+              )
+
+          now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+          replacements = {
+              "{{VERSION_TAG}}": version_tag,
+              "{{RELEASE_CHANNEL}}": channel,
+              "{{SHORT_SHA}}": sha[:7],
+              "{{COMMIT_URL}}": f"https://github.com/{repo}/commit/{sha}",
+              "{{PROTOCOL_VERSION}}": protocol_version,
+              "{{ENGINE_VERSION}}": engine_version,
+              "{{APK_SIGNING_BADGE}}": apk_signing_badge,
+              "{{APK_SIGNING_NOTICE}}": apk_signing_notice,
+              "{{RELEASE_DATE_UTC}}": now_utc,
+              "{{WORKFLOW_RUN_URL}}": f"https://github.com/{repo}/actions/runs/{run_id}",
+              "{{RELEASE_HIGHLIGHTS}}": highlights,
+              "{{APK_FILENAME}}": apk_name,
+              "{{APK_SIZE_HUMAN}}": fmt_size(apk_path),
+              "{{APK_SHA256}}": sha256_file(apk_path),
+              "{{PC_ZIP_FILENAME}}": zip_name,
+              "{{PC_ZIP_SIZE_HUMAN}}": fmt_size(zip_path),
+              "{{PC_ZIP_SHA256}}": sha256_file(zip_path),
+              "{{SHA256SUMS_CONTENT}}": sums_path.read_text(encoding="utf-8").strip(),
+          }
+
+          rendered = template_path.read_text(encoding="utf-8")
+          for token, value in replacements.items():
+              rendered = rendered.replace(token, value)
+
+          # Collapse excessive blank lines when optional notice block is empty
+          rendered = re.sub(r"\n{3,}", "\n\n", rendered).strip() + "\n"
+
+          unresolved = sorted(set(re.findall(r"\{\{[A-Z0-9_]+\}\}", rendered)))
+          if unresolved:
+              raise SystemExit(f"Unresolved release template tokens detected: {unresolved}")
+
+          out_notes = dist_dir / "RELEASE_NOTES.md"
+          out_notes.write_text(rendered, encoding="utf-8")
+          print(f"Rendered standardized release notes from {template_path} -> {out_notes}")
+          PY
+
+          {
+            echo "### Release Package & Notes Preview (${VERSION_TAG})"
+            echo ""
+            echo "- Dry-run: \`${IS_DRY_RUN}\` | Draft: \`${IS_DRAFT}\` | Pre-release: \`${IS_PRERELEASE}\` | APK Signing: \`${APK_SIGNING_MODE}\`"
+            echo ""
+            cat release-dist/RELEASE_NOTES.md
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Clean-Room Release Bundle Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-bundle-${{ needs.verify-gate.outputs.version_tag }}
+          path: release-dist/*
+          retention-days: 14
+
+      - name: Publish Controlled GitHub Release (Draft by Default)
+        if: ${{ needs.verify-gate.outputs.is_dry_run == 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        with:
+          tag_name: ${{ needs.verify-gate.outputs.version_tag }}
+          name: HFX-Revived ${{ needs.verify-gate.outputs.version_tag }}
+          draft: ${{ needs.verify-gate.outputs.is_draft == 'true' }}
+          prerelease: ${{ needs.verify-gate.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: release-dist/RELEASE_NOTES.md
+          fail_on_unmatched_files: true
+          files: |
+            release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-android.apk
+            release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-pc-win-x64.zip
+            release-dist/SHA256SUMS.txt

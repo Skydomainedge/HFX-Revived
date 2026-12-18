@@ -4,10 +4,14 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
 
+import top.weixiansen574.hybridfilexfer.core.lifecycle.BoundedShutdownCoordinator;
+import top.weixiansen574.hybridfilexfer.core.lifecycle.BoundedShutdownCoordinator.Task;
+
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.SocketException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,6 +28,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import top.weixiansen574.hybridfilexfer.core.AbstractHFXServer;
+import top.weixiansen574.hybridfilexfer.core.HFXService;
 import top.weixiansen574.hybridfilexfer.core.Utils;
 import top.weixiansen574.hybridfilexfer.core.bean.Directory;
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile;
@@ -32,11 +37,15 @@ import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo;
 import top.weixiansen574.hybridfilexfer.core.callback.ClientCallBack;
 import top.weixiansen574.hybridfilexfer.core.callback.ServerHandshakeCallback;
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcCapabilities;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcDtos;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcEvents;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcFrameLimits;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcJson;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcMethods;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcPayloads;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2ContractEngine;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2Dtos;
 import top.weixiansen574.hybridfilexfer.core.ipc.JsonRpcError;
 import top.weixiansen574.hybridfilexfer.core.ipc.JsonRpcRequest;
 import top.weixiansen574.hybridfilexfer.core.ipc.JsonRpcResponse;
@@ -81,6 +90,10 @@ public class HfxEngineController implements AutoCloseable {
         RemoteFile resolveLocalFile(AbstractHFXServer server, String path) throws Exception;
     }
 
+    public interface MemoryAvailabilityProvider {
+        long getAvailableMemoryMB();
+    }
+
     private final String deviceId;
     private final String deviceName;
     private final UsbNicAdvisor usbNicAdvisor;
@@ -89,6 +102,10 @@ public class HfxEngineController implements AutoCloseable {
     private final MdnsAdvertisementBridge mdnsBridge;
     private final PairClient pairClient;
     private final long progressThrottleMs;
+    private final IpcV2ContractEngine contractEngine;
+    private volatile MemoryAvailabilityProvider memoryAvailabilityProvider;
+    private volatile boolean enforceAuthReportOnStart = false;
+    private volatile String peerQuickPathsLoadedSessionId;
 
     private final CopyOnWriteArrayList<EventListener> listeners = new CopyOnWriteArrayList<>();
     private final Object lifecycleLock = new Object();
@@ -150,6 +167,16 @@ public class HfxEngineController implements AutoCloseable {
         this.trustedPcStore = trustedPcStore != null ? trustedPcStore : new TrustedPcStore();
         this.mdnsBridge = mdnsBridge != null ? mdnsBridge : MdnsAdvertisementBridge.NO_OP;
         this.pairClient = pairClient != null ? pairClient : new PairClient();
+        this.contractEngine = new IpcV2ContractEngine(
+                "android",
+                this.deviceId,
+                IpcCapabilities.DEFAULT_V2_CAPABILITIES,
+                new IpcV2ContractEngine.EventEmitter() {
+                    @Override
+                    public void emit(String eventName, Object payload) {
+                        emitEvent(eventName, payload);
+                    }
+                });
 
         this.trustedPcStore.setPendingCommitListener(new TrustedPcStore.PendingCommitListener() {
             @Override
@@ -167,7 +194,7 @@ public class HfxEngineController implements AutoCloseable {
     }
 
     public void configurePairDefaults(int serverPort, int ioMode, int localBuffers, int remoteBuffers) {
-        if (serverPort > 0) this.defaultPairServerPort = serverPort;
+        if (serverPort >= 0) this.defaultPairServerPort = serverPort;
         this.defaultPairIoMode = Math.max(0, ioMode);
         if (localBuffers >= 16) this.defaultPairLocalBuffers = localBuffers;
         if (remoteBuffers >= 16) this.defaultPairRemoteBuffers = remoteBuffers;
@@ -179,6 +206,72 @@ public class HfxEngineController implements AutoCloseable {
 
     public String getDeviceId() {
         return deviceId;
+    }
+
+    public IpcV2ContractEngine getContractEngine() {
+        return contractEngine;
+    }
+
+    public void setMemoryAvailabilityProvider(MemoryAvailabilityProvider provider) {
+        this.memoryAvailabilityProvider = provider;
+    }
+
+    public void setEnforceAuthReportOnStart(boolean enforce) {
+        this.enforceAuthReportOnStart = enforce;
+    }
+
+    public static List<String> getSupportedMethods() {
+        return Collections.unmodifiableList(Arrays.asList(
+                IpcMethods.ENGINE_NEGOTIATE,
+                IpcMethods.ENGINE_GET_SNAPSHOT,
+                IpcMethods.ENGINE_REFRESH_NICS,
+                IpcMethods.ENGINE_SHUTDOWN,
+                IpcMethods.PAIR_CANCEL,
+                IpcMethods.PAIR_SUBMIT_QR_URI,
+                IpcMethods.PEERS_LIST,
+                IpcMethods.PEERS_REMOVE,
+                IpcMethods.SERVER_START,
+                IpcMethods.SERVER_STOP,
+                IpcMethods.SESSION_DISCONNECT,
+                IpcMethods.SESSION_SET_RECONNECT_POLICY,
+                IpcMethods.FS_LIST,
+                IpcMethods.FS_MKDIR,
+                IpcMethods.FS_DELETE,
+                IpcMethods.FS_QUICK_PATHS_LIST,
+                IpcMethods.FS_BOOKMARKS_PUT,
+                IpcMethods.FS_BOOKMARKS_REMOVE,
+                IpcMethods.TRANSFER_START,
+                IpcMethods.TRANSFER_CANCEL,
+                IpcMethods.DIAG_GET_EVENTS,
+                IpcMethods.DIAG_EXPORT_SANITIZED,
+                IpcMethods.AUTH_GET_PATH_REPORT,
+                IpcMethods.POLICY_GET,
+                IpcMethods.POLICY_SET,
+                IpcMethods.POLICY_APPLY_RECOMMENDATION,
+                IpcMethods.POLICY_EMERGENCY_ROLLBACK,
+                IpcMethods.ROUTING_GET_DIAGNOSTICS
+        ));
+    }
+
+    public static List<String> getSupportedEvents() {
+        return Collections.unmodifiableList(Arrays.asList(
+                IpcEvents.PAIR_SUCCEEDED,
+                IpcEvents.PAIR_FAILED,
+                IpcEvents.SESSION_STATE_CHANGED,
+                IpcEvents.RAIL_STATUS,
+                IpcEvents.RAIL_CONFLICT_RESOLVED,
+                IpcEvents.DIAGNOSTIC_WARNING,
+                IpcEvents.TRANSFER_PROGRESS,
+                IpcEvents.TRANSFER_COMPLETED,
+                IpcEvents.TRANSFER_ERROR,
+                IpcEvents.DIAG_EVENTS_AVAILABLE,
+                IpcEvents.POLICY_CHANGED,
+                IpcEvents.POLICY_ROLLBACK_COMPLETED,
+                IpcEvents.ROUTING_DIAGNOSTICS_UPDATED,
+                IpcEvents.FS_QUICK_PATHS_CHANGED,
+                IpcEvents.SESSION_RECONNECT_CHANGED,
+                IpcEvents.RAIL_DEGRADED
+        ));
     }
 
     public void addEventListener(EventListener listener) {
@@ -206,6 +299,12 @@ public class HfxEngineController implements AutoCloseable {
     }
 
     public String dispatchCommandJson(String method, String paramsJson) {
+        if (IpcFrameLimits.exceedsMaxFrameBytes(paramsJson)) {
+            return IpcJson.toJson(JsonRpcResponse.error(null, new JsonRpcError(
+                    JsonRpcError.INVALID_REQUEST,
+                    "IPC JSON frame exceeds " + IpcFrameLimits.MAX_FRAME_BYTES + " byte limit",
+                    IpcFrameLimits.reasonData(IpcFrameLimits.REASON_FRAME_TOO_LARGE))));
+        }
         JsonObject params = null;
         if (paramsJson != null && !paramsJson.trim().isEmpty()) {
             try {
@@ -221,10 +320,16 @@ public class HfxEngineController implements AutoCloseable {
                         null, JsonRpcError.PARSE_ERROR, "Malformed paramsJson: " + e.getMessage()));
             }
         }
-        return IpcJson.toJson(dispatch(null, method, params));
+        return encodeBoundedResponse(dispatch(null, method, params));
     }
 
     public String dispatchRawJsonRpcLine(String rawLine) {
+        if (IpcFrameLimits.exceedsMaxFrameBytes(rawLine)) {
+            return IpcJson.toJson(JsonRpcResponse.error(null, new JsonRpcError(
+                    JsonRpcError.INVALID_REQUEST,
+                    "IPC JSON frame exceeds " + IpcFrameLimits.MAX_FRAME_BYTES + " byte limit",
+                    IpcFrameLimits.reasonData(IpcFrameLimits.REASON_FRAME_TOO_LARGE))));
+        }
         JsonRpcRequest req;
         try {
             req = IpcJson.fromJson(rawLine, JsonRpcRequest.class);
@@ -235,7 +340,20 @@ public class HfxEngineController implements AutoCloseable {
             return IpcJson.toJson(JsonRpcResponse.error(
                     req != null ? req.id : null, JsonRpcError.INVALID_REQUEST, "Missing method"));
         }
-        return IpcJson.toJson(dispatch(req.id, req.method, req.params));
+        return encodeBoundedResponse(dispatch(req.id, req.method, req.params));
+    }
+
+    private static String encodeBoundedResponse(JsonRpcResponse response) {
+        String encoded = IpcJson.toJson(response);
+        if (IpcFrameLimits.exceedsMaxFrameBytes(encoded)) {
+            return IpcJson.toJson(JsonRpcResponse.error(
+                    response != null ? response.id : null,
+                    new JsonRpcError(
+                            JsonRpcError.INTERNAL_ERROR,
+                            "IPC response exceeds " + IpcFrameLimits.MAX_FRAME_BYTES + " byte limit",
+                            IpcFrameLimits.reasonData(IpcFrameLimits.REASON_FRAME_TOO_LARGE))));
+        }
+        return encoded;
     }
 
     public JsonRpcResponse dispatch(JsonElement id, String method, JsonObject params) {
@@ -244,7 +362,11 @@ public class HfxEngineController implements AutoCloseable {
         }
         String m = method.trim();
         try {
-            if (IpcMethods.ENGINE_GET_SNAPSHOT.equals(m)) {
+            if (IpcMethods.ENGINE_NEGOTIATE.equals(m)) {
+                IpcV2Dtos.IpcNegotiationRequest p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.IpcNegotiationRequest.class) : null;
+                return ok(id, contractEngine.negotiate(p, getSupportedMethods(), getSupportedEvents()));
+            } else if (IpcMethods.ENGINE_GET_SNAPSHOT.equals(m)) {
                 return ok(id, getSnapshot());
             } else if (IpcMethods.ENGINE_REFRESH_NICS.equals(m)) {
                 return ok(id, refreshNics());
@@ -255,6 +377,10 @@ public class HfxEngineController implements AutoCloseable {
                 return ok(id, startServer(p));
             } else if (IpcMethods.SERVER_STOP.equals(m) || IpcMethods.SESSION_DISCONNECT.equals(m)) {
                 return ok(id, stopServer());
+            } else if (IpcMethods.SESSION_SET_RECONNECT_POLICY.equals(m)) {
+                IpcV2Dtos.SessionSetReconnectPolicyParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.SessionSetReconnectPolicyParams.class) : null;
+                return ok(id, contractEngine.setReconnectPolicy(p));
             } else if (IpcMethods.FS_LIST.equals(m)) {
                 IpcPayloads.FsListParams p = params != null
                         ? IpcJson.fromJson(params, IpcPayloads.FsListParams.class)
@@ -270,6 +396,19 @@ public class HfxEngineController implements AutoCloseable {
                         ? IpcJson.fromJson(params, IpcPayloads.FsDeleteParams.class)
                         : null;
                 return ok(id, deleteFile(p));
+            } else if (IpcMethods.FS_QUICK_PATHS_LIST.equals(m)) {
+                IpcV2Dtos.QuickPathsListParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.QuickPathsListParams.class)
+                        : new IpcV2Dtos.QuickPathsListParams();
+                return ok(id, listQuickPaths(p));
+            } else if (IpcMethods.FS_BOOKMARKS_PUT.equals(m)) {
+                IpcV2Dtos.BookmarksPutParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.BookmarksPutParams.class) : null;
+                return ok(id, contractEngine.putBookmark(p));
+            } else if (IpcMethods.FS_BOOKMARKS_REMOVE.equals(m)) {
+                IpcV2Dtos.BookmarksRemoveParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.BookmarksRemoveParams.class) : null;
+                return ok(id, contractEngine.removeBookmark(p));
             } else if (IpcMethods.TRANSFER_START.equals(m)) {
                 IpcPayloads.TransferStartParams p = params != null
                         ? IpcJson.fromJson(params, IpcPayloads.TransferStartParams.class)
@@ -293,19 +432,77 @@ public class HfxEngineController implements AutoCloseable {
                         ? IpcJson.fromJson(params, IpcPayloads.PeerRemoveParams.class)
                         : null;
                 return ok(id, removeTrustedPeer(p));
-            } else if (IpcMethods.PAIR_START_QR.equals(m)) {
+            } else if (IpcMethods.DIAG_GET_EVENTS.equals(m)) {
+                IpcV2Dtos.DiagnosticEventsQuery p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.DiagnosticEventsQuery.class) : null;
+                return ok(id, contractEngine.getDiagnosticEvents(p));
+            } else if (IpcMethods.DIAG_EXPORT_SANITIZED.equals(m)) {
+                IpcV2Dtos.SanitizedExportParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.SanitizedExportParams.class) : null;
+                return ok(id, contractEngine.exportSanitizedDiagnostics(p));
+            } else if (IpcMethods.AUTH_GET_PATH_REPORT.equals(m)) {
+                return ok(id, contractEngine.getAuthPathReport());
+            } else if (IpcMethods.POLICY_GET.equals(m)) {
+                return ok(id, contractEngine.getPolicyView());
+            } else if (IpcMethods.POLICY_SET.equals(m)) {
+                return ok(id, contractEngine.setPolicy(params));
+            } else if (IpcMethods.POLICY_APPLY_RECOMMENDATION.equals(m)) {
+                IpcV2Dtos.PolicyApplyRecommendationParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.PolicyApplyRecommendationParams.class) : null;
+                return ok(id, contractEngine.applyRecommendation(p));
+            } else if (IpcMethods.POLICY_EMERGENCY_ROLLBACK.equals(m)) {
+                IpcV2Dtos.PolicyEmergencyRollbackParams p = params != null
+                        ? IpcJson.fromJson(params, IpcV2Dtos.PolicyEmergencyRollbackParams.class) : null;
+                return ok(id, contractEngine.emergencyRollback(p));
+            } else if (IpcMethods.ROUTING_GET_DIAGNOSTICS.equals(m)) {
+                return ok(id, contractEngine.getRoutingDiagnostics());
+            } else if (IpcMethods.PAIR_START_QR.equals(m) || IpcMethods.SESSION_CONNECT.equals(m)) {
                 return JsonRpcResponse.error(id, JsonRpcError.METHOD_NOT_FOUND,
                         "Method is only supported on PC engine: " + m);
             } else {
                 return JsonRpcResponse.error(id, JsonRpcError.METHOD_NOT_FOUND, "Unknown method: " + m);
             }
+        } catch (IpcV2ContractEngine.ContractException e) {
+            return JsonRpcResponse.error(id, new JsonRpcError(e.code, e.getMessage(), e.data));
         } catch (ControllerException e) {
-            return JsonRpcResponse.error(id, e.code, e.getMessage());
+            return JsonRpcResponse.error(id, new JsonRpcError(e.code, e.getMessage(), e.data));
         } catch (JsonSyntaxException e) {
             return JsonRpcResponse.error(id, JsonRpcError.INVALID_PARAMS, "Invalid params: " + e.getMessage());
         } catch (Exception e) {
             return JsonRpcResponse.error(id, JsonRpcError.INTERNAL_ERROR,
                     e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+    }
+
+    public IpcV2Dtos.QuickPathsListResult listQuickPaths(IpcV2Dtos.QuickPathsListParams params)
+            throws IpcV2ContractEngine.ContractException {
+        String side = (params != null && params.side != null && !params.side.trim().isEmpty())
+                ? params.side.trim().toLowerCase() : "all";
+        if ("remote".equals(side) || "all".equals(side)) {
+            maybeLoadPeerQuickPaths();
+        }
+        return contractEngine.listQuickPaths(params);
+    }
+
+    private void maybeLoadPeerQuickPaths() {
+        AbstractHFXServer srv = this.activeServer;
+        String currentSession = contractEngine.getSessionId();
+        if (srv == null || currentSession == null || !srv.isControlSessionAlive()) {
+            return;
+        }
+        if (currentSession.equals(this.peerQuickPathsLoadedSessionId)) {
+            return;
+        }
+        this.peerQuickPathsLoadedSessionId = currentSession;
+        if (!srv.isPeerQuickPathsNegotiated()) {
+            contractEngine.setPeerQuickPaths(false, srv.getConnectedClientId(), null);
+            return;
+        }
+        try {
+            List<IpcV2Dtos.QuickPath> remotePaths = srv.fetchPeerQuickPaths();
+            contractEngine.setPeerQuickPaths(remotePaths != null, srv.getConnectedClientId(), remotePaths);
+        } catch (IOException ignored) {
+            contractEngine.setPeerQuickPaths(false, srv.getConnectedClientId(), null);
         }
     }
 
@@ -329,13 +526,16 @@ public class HfxEngineController implements AutoCloseable {
             snap.udcSpeed = advice.udcSpeed;
             snap.vpnActive = advice.vpnActive;
             snap.nics = new ArrayList<>(advice.nics);
+            contractEngine.setUdcPhysicalSpeed(advice.udcSpeed);
         } else {
             snap.udcSpeed = UsbNicAdvisor.SPEED_UNKNOWN;
+            contractEngine.setUdcPhysicalSpeed(UsbNicAdvisor.SPEED_UNKNOWN);
         }
         snap.rails = new ArrayList<>(this.railStatuses);
         snap.trustedPeers = trustedPcStore.listPeers();
         snap.remoteHomeDir = this.remoteHomeDir;
         snap.remoteFileSystem = this.remoteFileSystem;
+        contractEngine.populateSnapshotV2Fields(snap);
         return snap;
     }
 
@@ -516,8 +716,10 @@ public class HfxEngineController implements AutoCloseable {
      */
     public IpcPayloads.NicsRefreshResult applyAdvice(UsbNicAdvisor.AdviceResult advice) {
         this.lastAdvice = advice;
+        contractEngine.bumpNetworkEpoch();
         IpcPayloads.NicsRefreshResult result = new IpcPayloads.NicsRefreshResult();
         if (advice != null) {
+            contractEngine.setUdcPhysicalSpeed(advice.udcSpeed);
             result.nics = new ArrayList<>(advice.nics);
             result.udcSpeed = advice.udcSpeed;
             result.vpnActive = advice.vpnActive;
@@ -541,10 +743,24 @@ public class HfxEngineController implements AutoCloseable {
             throw new ControllerException(JsonRpcError.INTERNAL_ERROR, "Server backend not configured");
         }
         final IpcPayloads.ServerStartParams p = params != null ? params : new IpcPayloads.ServerStartParams();
-        final int port = p.port > 0 ? p.port : ProtocolConstants.DEFAULT_CONTROL_PORT;
+        final int port = p.port >= 0 ? p.port : ProtocolConstants.DEFAULT_CONTROL_PORT;
         final List<ServerNetInterface> selectedInterfaces = resolveServerInterfaces(p);
         if (selectedInterfaces.isEmpty()) {
-            throw new ControllerException(JsonRpcError.INVALID_PARAMS, "No network interfaces selected");
+            throw new ControllerException(JsonRpcError.INVALID_PARAMS, "No network interfaces selected",
+                    IpcFrameLimits.reasonData("NO_RAILS_SELECTED"));
+        }
+        MemoryAvailabilityProvider memProvider = this.memoryAvailabilityProvider;
+        if (memProvider != null) {
+            long availMb = memProvider.getAvailableMemoryMB();
+            if (availMb > 0 && p.localBufferCount > availMb) {
+                throw new ControllerException(JsonRpcError.INVALID_PARAMS,
+                        "Requested localBufferCount (" + p.localBufferCount
+                                + ") exceeds available memory (" + availMb + " MB)",
+                        IpcFrameLimits.reasonData("INSUFFICIENT_MEMORY"));
+            }
+        }
+        if (enforceAuthReportOnStart && p.ioMode != 0) {
+            validatePrivilegedIoModeAuthority(p.ioMode);
         }
 
         final long mySessionId;
@@ -580,6 +796,8 @@ public class HfxEngineController implements AutoCloseable {
                                     final IpcPayloads.ServerStartParams p,
                                     final List<ServerNetInterface> selectedInterfaces) {
         AbstractHFXServer server = null;
+        final AtomicBoolean handshakeOk = new AtomicBoolean(false);
+        final AtomicBoolean handshakeSessionStarted = new AtomicBoolean(false);
         try {
             server = backend.acquireServer(p.ioMode);
             if (server == null) {
@@ -596,11 +814,16 @@ public class HfxEngineController implements AutoCloseable {
                 server.setPreferredBlockSize(p.preferredBlockSize);
             }
             server.setSpeedMonitorIntervalMs(progressThrottleMs);
+            server.setLocalQuickPathsProvider(new HFXService.LocalQuickPathsProvider() {
+                @Override
+                public List<IpcV2Dtos.QuickPath> getLocalQuickPaths() {
+                    return contractEngine.computeLocalQuickPathsForPeerExport();
+                }
+            });
             trustedPcStore.setExplicitAuthRequired(p.authRequired);
             server.setAuthProvider(trustedPcStore);
 
             final AbstractHFXServer boundServer = server;
-            final AtomicBoolean handshakeOk = new AtomicBoolean(false);
             final String udcSpeed = lastAdvice != null ? lastAdvice.udcSpeed : UsbNicAdvisor.SPEED_UNKNOWN;
 
             boundServer.startServer(
@@ -609,14 +832,30 @@ public class HfxEngineController implements AutoCloseable {
                     Math.max(16, p.localBufferCount),
                     Math.max(16, p.remoteBufferCount),
                     new ServerHandshakeCallback() {
+                        private String handshakePeerId;
+
+                        private void ensureHandshakeSessionStarted() {
+                            synchronized (lifecycleLock) {
+                                String peerId = boundServer.getConnectedClientId();
+                                if (handshakeSessionStarted.compareAndSet(false, true)) {
+                                    contractEngine.startNewSession(peerId);
+                                    handshakePeerId = peerId;
+                                } else if (peerId != null && !peerId.equals(handshakePeerId)) {
+                                    // Rail acceptance can precede publication of the authenticated peer ID.
+                                    contractEngine.updateConnectedPeerDeviceId(peerId);
+                                    handshakePeerId = peerId;
+                                }
+                            }
+                        }
+
                         @Override
                         public void onBindFailed(int failedPort) {
-                            CountDownLatch latch = activeServerBoundLatch;
-                            if (latch != null) latch.countDown();
                             emitEvent(IpcEvents.DIAGNOSTIC_WARNING,
                                     new IpcPayloads.DiagnosticWarningPayload("BIND_FAILED",
                                             "Failed to bind server port " + failedPort));
                             transitionIfCurrent(mySessionId, SessionState.ERROR, "Bind failed on port " + failedPort);
+                            CountDownLatch latch = activeServerBoundLatch;
+                            if (latch != null) latch.countDown();
                         }
 
                         @Override
@@ -651,6 +890,7 @@ public class HfxEngineController implements AutoCloseable {
                         @Override
                         public void onRailAccepted(String name, int railId, int streamIndex, int streamCount) {
                             if (sessionSeq.get() != mySessionId) return;
+                            ensureHandshakeSessionStarted();
                             if (state == SessionState.DISCOVERING) {
                                 transitionIfCurrent(mySessionId, SessionState.CONNECTING, "Client handshake in progress");
                             }
@@ -661,6 +901,47 @@ public class HfxEngineController implements AutoCloseable {
                         public void onAcceptFailed(String name) {
                             if (sessionSeq.get() != mySessionId) return;
                             updateRailState(name, "FAILED", 1, udcSpeed, "Accept failed");
+                        }
+
+                        @Override
+                        public void onHandshakeAborted(String reason) {
+                            synchronized (lifecycleLock) {
+                                if (sessionSeq.get() != mySessionId) return;
+                                handshakeSessionStarted.set(false);
+                                handshakePeerId = null;
+                                contractEngine.clearSession();
+                                if (state == SessionState.CONNECTING) {
+                                    updateAllRailStates("WAITING", udcSpeed);
+                                    transitionIfCurrent(mySessionId, SessionState.DISCOVERING,
+                                            "Waiting for client after aborted handshake");
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onRailDegraded(int railId,
+                                                   String name,
+                                                   RailType railType,
+                                                   String reasonCode,
+                                                   String detail) {
+                            if (sessionSeq.get() != mySessionId) return;
+                            ensureHandshakeSessionStarted();
+                            IpcDtos.RailStatusInfo info = new IpcDtos.RailStatusInfo();
+                            info.railId = railId;
+                            info.name = name;
+                            info.type = railType != null ? railType.name() : "OTHER";
+                            info.state = "DEGRADED";
+                            info.udcSpeed = udcSpeed;
+                            info.udcPhysicalSpeed = udcSpeed;
+                            info.degradedReason = reasonCode;
+                            info.lastError = detail;
+                            contractEngine.setDegradedReason(reasonCode);
+                            IpcV2Dtos.RailChangePayload payload =
+                                    contractEngine.buildRailChangePayload(railId, info, reasonCode, true);
+                            emitEvent(IpcEvents.RAIL_DEGRADED, payload);
+                            contractEngine.recordDiagnosticEvent("WARN", "handshake", "RAIL_DEGRADED",
+                                    name + " degraded (" + reasonCode + "): " + (detail != null ? detail : ""),
+                                    railId, null, Collections.singletonMap("reasonCode", reasonCode));
                         }
 
                         @Override
@@ -682,10 +963,20 @@ public class HfxEngineController implements AutoCloseable {
                         @Override
                         public void onConnectSuccess() {
                             if (sessionSeq.get() != mySessionId) return;
+                            ensureHandshakeSessionStarted();
                             handshakeOk.set(true);
                             remoteHomeDir = boundServer.getRemoteHomeDir() != null ? boundServer.getRemoteHomeDir() : "/";
                             remoteFileSystem = boundServer.getRemoteFileSystem();
+                            peerQuickPathsLoadedSessionId = null;
                             List<IpcDtos.RailStatusInfo> connectedRails = boundServer.getRailStatusInfos("CONNECTED", udcSpeed);
+                            List<IpcDtos.RailStatusInfo> activeConnectedOnly = new ArrayList<>();
+                            for (IpcDtos.RailStatusInfo r : connectedRails) {
+                                if ("CONNECTED".equals(r.state)) {
+                                    activeConnectedOnly.add(r);
+                                }
+                            }
+                            contractEngine.setPrimaryRailId(
+                                    activeConnectedOnly.size() == 1 ? activeConnectedOnly.get(0).railId : null);
                             railStatuses = connectedRails;
                             emitRailStatus(connectedRails);
                             transitionIfCurrent(mySessionId, SessionState.CONNECTED,
@@ -704,6 +995,11 @@ public class HfxEngineController implements AutoCloseable {
                                 e.getMessage() != null ? e.getMessage() : e.toString()));
             }
         } finally {
+            synchronized (lifecycleLock) {
+                if (!handshakeOk.get() && handshakeSessionStarted.get() && sessionSeq.get() == mySessionId) {
+                    contractEngine.clearSession();
+                }
+            }
             cleanupSessionIfCurrent(mySessionId, server);
         }
     }
@@ -737,6 +1033,8 @@ public class HfxEngineController implements AutoCloseable {
         }
         activePairAck = null;
         mdnsBridge.stopAdvertising();
+        contractEngine.clearSession();
+        this.peerQuickPathsLoadedSessionId = null;
         emitRailStatus(Collections.emptyList());
         transitionState(SessionState.IDLE, "Server stopped");
         return new IpcPayloads.OkResult(true, "Stopped");
@@ -845,6 +1143,11 @@ public class HfxEngineController implements AutoCloseable {
                 throw new ControllerException(JsonRpcError.INVALID_STATE,
                         "Cannot start transfer in state " + state);
             }
+            if (!activeServer.hasActiveDataRails()) {
+                throw new ControllerException(JsonRpcError.INVALID_STATE,
+                        "NO_ACTIVE_DATA_RAILS: Control session is alive without active data rails",
+                        IpcFrameLimits.reasonData("NO_ACTIVE_DATA_RAILS"));
+            }
             server = activeServer;
             mySessionId = sessionSeq.get();
             this.activeTransferDirection = direction;
@@ -878,12 +1181,21 @@ public class HfxEngineController implements AutoCloseable {
 
     public IpcPayloads.OkResult shutdown() {
         if (closed.compareAndSet(false, true)) {
-            cancelPairing();
-            stopServer();
-            mdnsBridge.stopAdvertising();
-            serverExecutor.shutdownNow();
-            transferExecutor.shutdownNow();
-            pairExecutor.shutdownNow();
+            new BoundedShutdownCoordinator().shutdown(
+                    java.util.Arrays.asList(
+                            new Task("cancel-transfer", this::cancelTransfer),
+                            new Task("cancel-pairing", this::cancelPairing)),
+                    java.util.Arrays.asList(
+                            new Task("server", () -> {
+                                try {
+                                    stopServer();
+                                } finally {
+                                    serverExecutor.shutdownNow();
+                                }
+                            }),
+                            new Task("advertising", mdnsBridge::stopAdvertising),
+                            new Task("transfer-workers", () -> transferExecutor.shutdownNow()),
+                            new Task("pair-workers", () -> pairExecutor.shutdownNow())));
         }
         return new IpcPayloads.OkResult(true, "Engine shut down");
     }
@@ -1211,8 +1523,36 @@ public class HfxEngineController implements AutoCloseable {
                 }
             }
             mdnsBridge.stopAdvertising();
+            contractEngine.clearSession();
+            this.peerQuickPathsLoadedSessionId = null;
             emitRailStatus(Collections.emptyList());
             transitionState(SessionState.IDLE, "Session ended");
+        }
+    }
+
+    private void validatePrivilegedIoModeAuthority(int ioMode) throws ControllerException {
+        IpcV2Dtos.AuthPathReport report;
+        try {
+            report = contractEngine.getAuthPathReport();
+        } catch (IpcV2ContractEngine.ContractException e) {
+            throw new ControllerException(e.code, e.getMessage(), e.data);
+        }
+        String requiredTier = (ioMode == 1) ? "T3" : "T1";
+        int requiredRank = (ioMode == 1) ? 3 : 1;
+        int effectiveRank = "T3".equals(report.effectiveTier) ? 3
+                : ("T2".equals(report.effectiveTier) ? 2 : ("T1".equals(report.effectiveTier) ? 1 : 0));
+        if (Boolean.TRUE.equals(report.requiresUserAction)) {
+            String reason = report.failureCode != null ? report.failureCode : "SHIZUKU_PERMISSION_REQUIRED";
+            throw new ControllerException(JsonRpcError.INVALID_STATE,
+                    "Privileged IO mode requires user authorization (" + reason + ")",
+                    IpcFrameLimits.reasonData(reason));
+        }
+        if (effectiveRank < requiredRank) {
+            String reason = report.failureCode != null ? report.failureCode : IpcFrameLimits.REASON_INSUFFICIENT_TIER;
+            throw new ControllerException(JsonRpcError.INVALID_STATE,
+                    "IO mode " + ioMode + " requires " + requiredTier + " authority (effective: "
+                            + report.effectiveTier + ")",
+                    IpcFrameLimits.reasonData(reason));
         }
     }
 
@@ -1316,8 +1656,12 @@ public class HfxEngineController implements AutoCloseable {
             }
             this.state = next;
         }
-        emitEvent(IpcEvents.SESSION_STATE_CHANGED,
-                new IpcPayloads.SessionStateChangedPayload(prev, next, detail));
+        IpcPayloads.SessionStateChangedPayload payload =
+                new IpcPayloads.SessionStateChangedPayload(prev, next, detail);
+        payload.snapshotRevision = contractEngine.bumpSnapshotRevision();
+        payload.sessionId = contractEngine.getSessionId();
+        payload.networkEpoch = contractEngine.getNetworkEpoch();
+        emitEvent(IpcEvents.SESSION_STATE_CHANGED, payload);
     }
 
     private void emitRailStatus(List<IpcDtos.RailStatusInfo> rails) {
@@ -1325,6 +1669,9 @@ public class HfxEngineController implements AutoCloseable {
         if (rails != null) {
             payload.rails.addAll(rails);
         }
+        payload.snapshotRevision = contractEngine.bumpSnapshotRevision();
+        payload.sessionId = contractEngine.getSessionId();
+        payload.networkEpoch = contractEngine.getNetworkEpoch();
         emitEvent(IpcEvents.RAIL_STATUS, payload);
     }
 
@@ -1362,10 +1709,16 @@ public class HfxEngineController implements AutoCloseable {
 
     public static final class ControllerException extends Exception {
         public final int code;
+        public final JsonObject data;
 
         public ControllerException(int code, String message) {
+            this(code, message, null);
+        }
+
+        public ControllerException(int code, String message, JsonObject data) {
             super(message);
             this.code = code;
+            this.data = data;
         }
     }
 

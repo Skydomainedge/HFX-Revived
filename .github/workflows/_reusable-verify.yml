@@ -1,0 +1,392 @@
+name: Shared Verification
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      mode:
+        type: string
+        default: selective
+      module:
+        type: string
+        default: core
+      run-pc-tests:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux Verification
+    if: ${{ inputs.target != 'windows' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Validate Verification Inputs
+        shell: bash
+        env:
+          VERIFY_TARGET: ${{ inputs.target }}
+          VERIFY_MODE: ${{ inputs.mode }}
+          VERIFY_MODULE: ${{ inputs.module }}
+        run: |
+          set -euo pipefail
+          [[ "$VERIFY_TARGET" == linux ]]
+          case "$VERIFY_MODE" in selective|full) ;; *) exit 1 ;; esac
+          case "$VERIFY_MODULE" in core|pc-engine|pc-shell|android) ;; *) exit 1 ;; esac
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Validate Gradle Wrapper Checksum
+        if: ${{ inputs.mode == 'full' }}
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+
+      - name: Static Supply-Chain, Format & Architecture Red-Line Audit
+        if: ${{ inputs.mode == 'full' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check_format_and_governance.py
+          python3 scripts/verify_m0a_licenses.py
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
+      - name: Setup Java 21
+        id: java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        id: gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          cache-disabled: ${{ inputs.mode == 'full' }}
+          cache-provider: basic
+          cache-read-only: ${{ inputs.mode == 'full' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/ci-build') }}
+
+      - name: Setup Android SDK & NDK
+        id: android
+        if: ${{ inputs.module == 'android' || inputs.mode == 'full' }}
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 cmake;3.22.1 ndk;27.3.13750724'
+
+      - name: Build & Unit Test Module (${{ inputs.module }})
+        id: build_test
+        shell: bash
+        env:
+          MODULE: ${{ inputs.mode == 'full' && 'full' || inputs.module }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/ci-diag"
+          (
+            set -euo pipefail
+            chmod +x ./gradlew
+            case "${MODULE}" in
+              full)
+                ./gradlew clean :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar :android:testDebugUnitTest :android:assembleDebug --no-daemon
+                python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
+                ;;
+              core)
+                ./gradlew :core:test --no-daemon
+                ;;
+              pc-engine)
+                ./gradlew :pc-engine:test :pc-engine:shadowJar --no-daemon
+                ;;
+              pc-shell)
+                ./gradlew :pc-shell:test :pc-shell:shadowJar --no-daemon
+                ;;
+              android)
+                ./gradlew :android:testDebugUnitTest :android:assembleDebug --no-daemon
+                python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
+                ;;
+              *)
+                echo "::error::Unknown module: ${MODULE}"
+                exit 1
+                ;;
+            esac
+          ) 2>&1 | tee "${RUNNER_TEMP}/ci-diag/build_test.log"
+
+      - name: Upload Module Test Reports
+        id: test_reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-reports-${{ inputs.module }}
+          path: |
+            core/build/test-results/
+            pc-engine/build/test-results/
+            pc-shell/build/test-results/
+            HybridFileXfer-Android/app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload PC Engine JAR
+        id: engine_jar
+        if: ${{ success() && inputs.module == 'pc-engine' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hfx-engine-jar
+          path: pc-engine/build/libs/hfx-engine-*.jar
+          retention-days: 14
+
+      - name: Upload PC Shell JAR
+        id: shell_jar
+        if: ${{ success() && inputs.module == 'pc-shell' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: hfx-shell-jar
+          path: pc-shell/build/libs/hfx-shell-*.jar
+          retention-days: 14
+
+      - name: Upload Debug APK
+        id: debug_apk
+        if: ${{ success() && (inputs.module == 'android' || inputs.mode == 'full') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: debug-apk
+          path: HybridFileXfer-Android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+      - name: Emit CI Diagnostics
+        id: diagnostics
+        if: always()
+        shell: bash
+        env:
+          DIAG_JOB: ${{ github.job }}
+          DIAG_STATUS: ${{ job.status }}
+          DIAG_SHA: ${{ github.sha }}
+          DIAG_RUN_ID: ${{ github.run_id }}
+          STEP_CHECKOUT: ${{ steps.checkout.outcome }}
+          STEP_JAVA: ${{ steps.java.outcome }}
+          STEP_GRADLE: ${{ steps.gradle.outcome }}
+          STEP_ANDROID: ${{ steps.android.outcome }}
+          STEP_BUILD_TEST: ${{ steps.build_test.outcome }}
+          STEP_TEST_REPORTS: ${{ steps.test_reports.outcome }}
+          STEP_ENGINE_JAR: ${{ steps.engine_jar.outcome }}
+          STEP_SHELL_JAR: ${{ steps.shell_jar.outcome }}
+          STEP_DEBUG_APK: ${{ steps.debug_apk.outcome }}
+        run: |
+          python3 .github/scripts/emit_ci_diagnostics.py \
+            --job "${DIAG_JOB}" --status "${DIAG_STATUS}" \
+            --commit-sha "${DIAG_SHA}" --run-id "${DIAG_RUN_ID}" \
+            --log-dir "${RUNNER_TEMP}/ci-diag" --output "${RUNNER_TEMP}/ci-diagnostics.json" \
+            --junit-dir core/build/test-results \
+            --junit-dir pc-engine/build/test-results \
+            --junit-dir pc-shell/build/test-results \
+            --junit-dir HybridFileXfer-Android/app/build/test-results \
+            --step-outcome "checkout=${STEP_CHECKOUT}" \
+            --step-outcome "java=${STEP_JAVA}" \
+            --step-outcome "gradle=${STEP_GRADLE}" \
+            --step-outcome "android=${STEP_ANDROID}" \
+            --step-outcome "build_test=${STEP_BUILD_TEST}" \
+            --step-outcome "test_reports=${STEP_TEST_REPORTS}" \
+            --step-outcome "engine_jar=${STEP_ENGINE_JAR}" \
+            --step-outcome "shell_jar=${STEP_SHELL_JAR}" \
+            --step-outcome "debug_apk=${STEP_DEBUG_APK}"
+
+      - name: Upload CI Diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-diagnostics-module-${{ inputs.module }}
+          path: ${{ runner.temp }}/ci-diagnostics.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows Verification
+    if: ${{ inputs.target == 'windows' }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Validate Verification Inputs
+        shell: pwsh
+        env:
+          VERIFY_TARGET: ${{ inputs.target }}
+          VERIFY_MODE: ${{ inputs.mode }}
+          VERIFY_MODULE: ${{ inputs.module }}
+        run: |
+          if ($env:VERIFY_TARGET -ne 'windows') { exit 1 }
+          if ($env:VERIFY_MODE -notin @('selective', 'full')) { exit 1 }
+          if ($env:VERIFY_MODULE -notin @('core', 'pc-engine', 'pc-shell', 'android')) { exit 1 }
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Java 21
+        id: java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        id: gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          cache-disabled: ${{ inputs.mode == 'full' }}
+          cache-provider: basic
+          cache-read-only: ${{ inputs.mode == 'full' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/ci-build') }}
+
+      - name: Setup .NET 8
+        id: dotnet
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Clean Windows Verification Outputs
+        if: ${{ inputs.mode == 'full' }}
+        shell: pwsh
+        run: |
+          .\gradlew.bat clean --no-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet clean HybridFileXferLauncher\HybridFileXferLauncher.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build LIFE-01 Engine JAR for every Windows run
+        id: engine_jar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
+          .\gradlew.bat :pc-engine:shadowJar --no-daemon *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/engine_jar.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test Core, PC Engine & PC Shell on Windows
+        id: windows_tests
+        if: ${{ inputs.run-pc-tests }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
+          .\gradlew.bat :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar --no-daemon *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/windows_tests.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build, Format-Check & Self-Verify Win11 Launcher (0-Warn + Style + Toast XML + Job Object)
+        id: launcher
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
+          dotnet build HybridFileXferLauncher\HybridFileXferLauncher.csproj -c Release -warnaserror *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/launcher.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet format style HybridFileXferLauncher\HybridFileXferLauncher.csproj --verify-no-changes --no-restore --severity warn --verbosity minimal *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/launcher.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet format analyzers HybridFileXferLauncher\HybridFileXferLauncher.csproj --verify-no-changes --no-restore --severity warn --verbosity minimal *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/launcher.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = ".\HybridFileXferLauncher\bin\Release\net8.0-windows10.0.19041.0\HybridFileXferLauncher.exe"
+          & $exe --verify-toast-xml *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/launcher.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --verify-job-object *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/launcher.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify LIFE-01 Windows normal and forced host exit
+        id: life01
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
+          $engineJar = (Get-ChildItem pc-engine/build/libs/hfx-engine-*.jar | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify_life01_windows.ps1 -EngineJar $engineJar *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/life01.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify PowerShell Scripts AST Syntax (scripts/*.ps1 & .github/scripts/*.ps1)
+        id: powershell_ast
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
+          $files = @(
+            Get-ChildItem -Path scripts -Filter '*.ps1' -File -ErrorAction SilentlyContinue
+            Get-ChildItem -Path .github\scripts -Filter '*.ps1' -File -ErrorAction SilentlyContinue
+          )
+          $files | ForEach-Object {
+            $tokens = $null
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs)
+            if ($errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error "$($_.Extent.File): $($_.Message)" }
+              exit 1
+            }
+            Write-Host "[OK] PowerShell AST valid: $($_.Name)"
+          } *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/powershell_ast.log" -Append
+
+      - name: Upload Windows Test Reports
+        id: test_reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-reports-windows
+          path: |
+            core/build/test-results/
+            pc-engine/build/test-results/
+            pc-shell/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Win11 Launcher Artifact
+        id: launcher_artifact
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.mode == 'full' && 'verified-win11-launcher' || 'win11-launcher-release' }}
+          path: HybridFileXferLauncher/bin/Release/net8.0-windows10.0.19041.0/**
+          retention-days: ${{ inputs.mode == 'full' && 1 || 14 }}
+          if-no-files-found: error
+
+      - name: Emit CI Diagnostics
+        id: diagnostics
+        if: always()
+        shell: pwsh
+        env:
+          DIAG_JOB: ${{ github.job }}
+          DIAG_STATUS: ${{ job.status }}
+          DIAG_SHA: ${{ github.sha }}
+          DIAG_RUN_ID: ${{ github.run_id }}
+          STEP_CHECKOUT: ${{ steps.checkout.outcome }}
+          STEP_JAVA: ${{ steps.java.outcome }}
+          STEP_GRADLE: ${{ steps.gradle.outcome }}
+          STEP_DOTNET: ${{ steps.dotnet.outcome }}
+          STEP_ENGINE_JAR: ${{ steps.engine_jar.outcome }}
+          STEP_WINDOWS_TESTS: ${{ steps.windows_tests.outcome }}
+          STEP_LAUNCHER: ${{ steps.launcher.outcome }}
+          STEP_LIFE01: ${{ steps.life01.outcome }}
+          STEP_POWERSHELL_AST: ${{ steps.powershell_ast.outcome }}
+          STEP_TEST_REPORTS: ${{ steps.test_reports.outcome }}
+          STEP_LAUNCHER_ARTIFACT: ${{ steps.launcher_artifact.outcome }}
+        run: |
+          python .github/scripts/emit_ci_diagnostics.py `
+            --job "$env:DIAG_JOB" --status "$env:DIAG_STATUS" `
+            --commit-sha "$env:DIAG_SHA" --run-id "$env:DIAG_RUN_ID" `
+            --log-dir "$env:RUNNER_TEMP/ci-diag" --output "$env:RUNNER_TEMP/ci-diagnostics.json" `
+            --junit-dir core/build/test-results `
+            --junit-dir pc-engine/build/test-results `
+            --junit-dir pc-shell/build/test-results `
+            --step-outcome "checkout=$env:STEP_CHECKOUT" `
+            --step-outcome "java=$env:STEP_JAVA" `
+            --step-outcome "gradle=$env:STEP_GRADLE" `
+            --step-outcome "dotnet=$env:STEP_DOTNET" `
+            --step-outcome "engine_jar=$env:STEP_ENGINE_JAR" `
+            --step-outcome "windows_tests=$env:STEP_WINDOWS_TESTS" `
+            --step-outcome "launcher=$env:STEP_LAUNCHER" `
+            --step-outcome "life01=$env:STEP_LIFE01" `
+            --step-outcome "powershell_ast=$env:STEP_POWERSHELL_AST" `
+            --step-outcome "test_reports=$env:STEP_TEST_REPORTS" `
+            --step-outcome "launcher_artifact=$env:STEP_LAUNCHER_ARTIFACT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload CI Diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-diagnostics-windows-verify
+          path: ${{ runner.temp }}/ci-diagnostics.json
+          retention-days: 7
+          if-no-files-found: ignore

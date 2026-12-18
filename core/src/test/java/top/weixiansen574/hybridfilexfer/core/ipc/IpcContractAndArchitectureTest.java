@@ -25,6 +25,22 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class IpcContractAndArchitectureTest {
+    @Test
+    public void testCiL0CoreThreadHygiene() throws Exception {
+        java.nio.file.Path sourceRoot = java.nio.file.Paths.get("src", "main", "java");
+        assertTrue(java.nio.file.Files.isDirectory(sourceRoot));
+        try (java.util.stream.Stream<java.nio.file.Path> paths = java.nio.file.Files.walk(sourceRoot)) {
+            for (java.nio.file.Path path : (Iterable<java.nio.file.Path>) paths
+                    .filter(p -> p.toString().endsWith(".java"))::iterator) {
+                String source = new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8);
+                assertFalse(path.toString(), source.matches("(?s).*setDaemon\\s*\\(\\s*false\\s*\\).*"));
+                assertFalse(path.toString(), source.matches(
+                        "(?s).*Executors\\.newFixedThreadPool\\(\\s*\\w+\\s*\\)\\s*;.*"));
+                assertFalse(path.toString(), source.contains("Executors.newSingleThreadExecutor()"));
+                assertFalse(path.toString(), source.contains("Executors.newCachedThreadPool()"));
+            }
+        }
+    }
 
     @Test
     public void testJsonRpcEnvelopesAndAllCoreDtosRoundTrip() {
@@ -167,6 +183,8 @@ public class IpcContractAndArchitectureTest {
                     content.contains("Ljava/awt/"));
             assertFalse(":core must NOT use System.out / PrintStream: " + cf.getName(),
                     content.contains("Ljava/io/PrintStream;"));
+            assertFalse(":core must NOT reference java.time.* (Android API 24 compatibility): " + cf.getName(),
+                    content.contains("Ljava/time/"));
         }
     }
 

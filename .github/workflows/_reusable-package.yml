@@ -1,0 +1,202 @@
+name: Package Verified Assets
+
+on:
+  workflow_call:
+    inputs:
+      version_tag:
+        required: true
+        type: string
+      is_prerelease:
+        required: true
+        type: boolean
+      is_dry_run:
+        required: true
+        type: boolean
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+    outputs:
+      apk_signing_mode:
+        value: ${{ jobs.package.outputs.apk_signing_mode }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package APK and Windows Archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      apk_signing_mode: ${{ steps.android_pkg.outputs.apk_signing_mode }}
+    steps:
+      - name: Checkout Clean Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          cache-disabled: true
+
+      - name: Setup Android SDK, Build-Tools & NDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 cmake;3.22.1 ndk;27.3.13750724'
+
+      - name: Download Verified Win11 Launcher Binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-win11-launcher
+          path: staging/launcher
+
+      - name: Build Clean PC Distribution JARs
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew clean :core:jar :pc-engine:jar :pc-engine:shadowJar :pc-shell:shadowJar --no-daemon
+
+      - name: Build & Sign Android APK (Signing Policy Enforced)
+        id: android_pkg
+        shell: bash
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+          IS_PRERELEASE: ${{ inputs.is_prerelease }}
+          IS_DRY_RUN: ${{ inputs.is_dry_run }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-dist
+          OUT_APK="release-dist/HFX-Revived-${VERSION_TAG}-android.apk"
+
+          has_signing_secrets=false
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            has_signing_secrets=true
+          fi
+
+          if [[ "${has_signing_secrets}" == "true" ]]; then
+            echo "Android signing secrets detected. Building and signing Release APK..."
+            ./gradlew :android:assembleRelease --no-daemon
+
+            UNSIGNED_APK=$(find HybridFileXfer-Android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)
+            if [[ -z "${UNSIGNED_APK}" || ! -f "${UNSIGNED_APK}" ]]; then
+              echo "::error::Release APK output not found after :android:assembleRelease."
+              exit 1
+            fi
+
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+            ALIGNED_APK="${RUNNER_TEMP}/android-aligned.apk"
+            KS_PASS_FILE="${RUNNER_TEMP}/ks.pass"
+            KEY_PASS_FILE="${RUNNER_TEMP}/key.pass"
+
+            cleanup() {
+              rm -f "${KEYSTORE_FILE}" "${ALIGNED_APK}" "${KS_PASS_FILE}" "${KEY_PASS_FILE}"
+            }
+            trap cleanup EXIT
+
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            chmod 600 "${KEYSTORE_FILE}"
+            printf '%s' "${ANDROID_KEYSTORE_PASSWORD}" > "${KS_PASS_FILE}"
+            printf '%s' "${ANDROID_KEY_PASSWORD}" > "${KEY_PASS_FILE}"
+            chmod 600 "${KS_PASS_FILE}" "${KEY_PASS_FILE}"
+
+            BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+            "${BUILD_TOOLS_DIR}/zipalign" -P 16 -v 4 "${UNSIGNED_APK}" "${ALIGNED_APK}"
+            "${BUILD_TOOLS_DIR}/apksigner" sign \
+              --ks "${KEYSTORE_FILE}" \
+              --ks-pass "file:${KS_PASS_FILE}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "file:${KEY_PASS_FILE}" \
+              --out "${OUT_APK}" \
+              "${ALIGNED_APK}"
+            "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "${OUT_APK}"
+
+            echo "apk_signing_mode=signed-release" >> "${GITHUB_OUTPUT}"
+          else
+            if [[ "${IS_PRERELEASE}" != "true" && "${IS_DRY_RUN}" != "true" ]]; then
+              echo "::error::Stable release tag '${VERSION_TAG}' requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD secrets."
+              echo "::error::Configure signing secrets per docs/GITHUB_GOVERNANCE_SETUP.md before tagging a stable release."
+              exit 1
+            fi
+
+            echo "::warning::Android signing secrets are not configured; falling back to Debug APK for prerelease/dry-run (${VERSION_TAG})."
+            ./gradlew :android:assembleDebug --no-daemon
+
+            DEBUG_APK=$(find HybridFileXfer-Android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)
+            if [[ -z "${DEBUG_APK}" || ! -f "${DEBUG_APK}" ]]; then
+              echo "::error::Debug APK output not found after :android:assembleDebug."
+              exit 1
+            fi
+            cp "${DEBUG_APK}" "${OUT_APK}"
+            echo "apk_signing_mode=debug-preview" >> "${GITHUB_OUTPUT}"
+          fi
+
+          python3 scripts/verify_apk_16kb.py "${OUT_APK}" --expected-target-sdk 34
+
+      - name: Package PC Win-x64 Archive & Generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+
+          PKG_DIR="HFX-Revived-${VERSION_TAG}-pc-win-x64"
+          rm -rf "staging/${PKG_DIR}"
+          mkdir -p "staging/${PKG_DIR}/launcher"
+
+          cp core/build/libs/core-*.jar "staging/${PKG_DIR}/"
+          cp pc-engine/build/libs/pc-engine-*.jar "staging/${PKG_DIR}/"
+          cp pc-engine/build/libs/hfx-engine-*.jar "staging/${PKG_DIR}/"
+          cp pc-shell/build/libs/hfx-shell-*.jar "staging/${PKG_DIR}/"
+          cp -r scripts/* "staging/${PKG_DIR}/"
+          cp -r staging/launcher/* "staging/${PKG_DIR}/launcher/"
+
+          if [[ ! -f "staging/${PKG_DIR}/launcher/HybridFileXferLauncher.exe" ]]; then
+            echo "::error::Verified HybridFileXferLauncher.exe missing from staging package."
+            exit 1
+          fi
+
+          OUT_ZIP="$(pwd)/release-dist/HFX-Revived-${VERSION_TAG}-pc-win-x64.zip"
+          (
+            cd staging
+            zip -r -9 "${OUT_ZIP}" "${PKG_DIR}"
+          )
+          unzip -t "${OUT_ZIP}" > /dev/null
+
+          (
+            cd release-dist
+            sha256sum \
+              "HFX-Revived-${VERSION_TAG}-android.apk" \
+              "HFX-Revived-${VERSION_TAG}-pc-win-x64.zip" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload Verified Assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verified-package
+          path: |
+            release-dist/HFX-Revived-${{ inputs.version_tag }}-android.apk
+            release-dist/HFX-Revived-${{ inputs.version_tag }}-pc-win-x64.zip
+            release-dist/SHA256SUMS.txt
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
