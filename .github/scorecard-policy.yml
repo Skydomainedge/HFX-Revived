@@ -1,0 +1,13 @@
+# All non-experimental checks that v5.7.0 supports for an explicit --commit.
+# A score below 10 produces a SARIF finding without gating the build on the score.
+version: 1
+policies:
+  Binary-Artifacts: {mode: enforced, score: 10}
+  CI-Tests: {mode: enforced, score: 10}
+  Code-Review: {mode: enforced, score: 10}
+  Dangerous-Workflow: {mode: enforced, score: 10}
+  License: {mode: enforced, score: 10}
+  Pinned-Dependencies: {mode: enforced, score: 10}
+  Security-Policy: {mode: enforced, score: 10}
+  Token-Permissions: {mode: enforced, score: 10}
+  Vulnerabilities: {mode: enforced, score: 10}

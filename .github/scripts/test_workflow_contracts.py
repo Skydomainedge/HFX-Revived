@@ -22,8 +22,10 @@ class WorkflowContracts(unittest.TestCase):
         self.workflows = {p.name: p.read_text(encoding="utf-8")
                           for p in (self.root / ".github/workflows").glob("*.yml")}
 
+        self.scorecard_policy = (self.root / ".github/scorecard-policy.yml").read_text(encoding="utf-8")
+
     def test_current_contracts(self):
-        self.assertEqual([], governance.workflow_contract_errors(self.workflows))
+        self.assertEqual([], governance.workflow_contract_errors(self.workflows, self.scorecard_policy))
 
     def test_verifier_suite_is_discoverable(self):
         import test_hfx_verify
@@ -38,7 +40,7 @@ class WorkflowContracts(unittest.TestCase):
         self.assertIn(old, self.workflows[filename])
         mutated = dict(self.workflows)
         mutated[filename] = mutated[filename].replace(old, new, 1)
-        errors = governance.workflow_contract_errors(mutated)
+        errors = governance.workflow_contract_errors(mutated, self.scorecard_policy)
         self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_missing_ci_gate_dependency(self):
@@ -245,6 +247,41 @@ class WorkflowContracts(unittest.TestCase):
         self.reject("scorecard-ci.yml", "uses: actions/upload-artifact@", "uses: github/codeql-action/upload-sarif@",
                     "without PAT or external publication")
         self.reject("scorecard-ci.yml", "contents: read", "contents: write", "read-only token")
+
+    def test_scorecard_ci_requires_policy_and_preserves_check_scope(self):
+        self.reject("scorecard-ci.yml", "--policy .github/scorecard-policy.yml", "", "triggering commit and tracked policy")
+        self.reject("scorecard-ci.yml", "--policy .github/scorecard-policy.yml",
+                    "--policy .github/scorecard-policy.yml --checks Binary-Artifacts", "without narrowing checks")
+        self.reject("scorecard-ci.yml", "      - .github/scorecard-policy.yml\n", "", "push must be scoped")
+        line = "  Binary-Artifacts: {mode: enforced, score: 10}\n"
+        for policy in ("", self.scorecard_policy.replace(line, ""),
+                       self.scorecard_policy.replace(line, line.replace("enforced", "disabled"))):
+            with self.subTest(policy=policy):
+                self.assertIn("Scorecard CI: version 1 policy must cover all nine v5.7.0 commit checks",
+                              governance.workflow_contract_errors(self.workflows, policy))
+
+    def test_scorecard_ci_rejects_checkout_overrides(self):
+        checkout = "          persist-credentials: false"
+        for option in ("ref: main", "repository: other/repo", "path: alternate", "persist-credentials: true",
+                       "token: ${{ github.token }}"):
+            with self.subTest(option=option):
+                self.reject("scorecard-ci.yml", checkout, f"{checkout}\n          {option}", "checkout must use the triggering revision")
+        self.reject("scorecard-ci.yml", checkout, f"          # {checkout.strip()}", "checkout must use the triggering revision")
+        self.reject("scorecard-ci.yml", "    timeout-minutes: 15", "    timeout-minutes: 15\n    defaults:\n      run:\n        working-directory: alternate",
+                    "runner configuration required")
+
+    def test_scorecard_ci_rejects_duplicate_args_and_comment_spoofs(self):
+        policy = "--policy .github/scorecard-policy.yml"
+        for override in (f"{policy}.missing", f"{policy} --policy alternate.yml", f"{policy} --commit HEAD",
+                         f"{policy} --repo https://github.com/other/repo"):
+            with self.subTest(override=override):
+                self.reject("scorecard-ci.yml", policy, override, "triggering commit and tracked policy")
+        self.reject("scorecard-ci.yml", f"{policy} --format sarif", f"--format sarif # {policy}",
+                    "triggering commit and tracked policy")
+        self.reject("scorecard-ci.yml", "          ENABLE_SARIF: 'true'", "          # ENABLE_SARIF: 'true'",
+                    "triggering commit and tracked policy")
+        self.reject("scorecard-ci.yml", "          retention-days: 7", "          retention-days: 70",
+                    "bounded private SARIF artifact")
 
     def test_scorecard_ci_stops_before_extracting_unverified_archive(self):
         job = governance.workflow_jobs(self.workflows["scorecard-ci.yml"])["scorecard"]

@@ -6,6 +6,7 @@ on:
       - ci/v4.5-0-ci-v2-g08-g09
     paths:
       - .github/workflows/scorecard-ci.yml
+      - .github/scorecard-policy.yml
       - .github/scripts/check_format_and_governance.py
       - .github/scripts/test_workflow_contracts.py
 
@@ -18,6 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Checkout Scorecard Policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Install Verified Scorecard CLI
         shell: bash
         run: |
@@ -39,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           "${RUNNER_TEMP}/scorecard-v5.7.0/scorecard" --repo "https://github.com/${GITHUB_REPOSITORY}" \
-            --commit "${GITHUB_SHA}" --format sarif > scorecard-results.sarif
+            --commit "${GITHUB_SHA}" --policy .github/scorecard-policy.yml --format sarif > scorecard-results.sarif
           jq -e '.version == "2.1.0" and (.runs | length > 0)' scorecard-results.sarif > /dev/null
 
       - name: Retain Scorecard Report

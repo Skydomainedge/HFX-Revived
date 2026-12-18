@@ -298,7 +298,7 @@ def workflow_steps(job: str) -> list[str]:
     return re.split(r"(?m)^      - ", job)[1:]
 
 
-def workflow_contract_errors(workflows: dict[str, str]) -> list[str]:
+def workflow_contract_errors(workflows: dict[str, str], scorecard_policy: str) -> list[str]:
     """Validate execution-site and cross-file verification contracts offline."""
     issues: list[str] = []
 
@@ -436,7 +436,7 @@ def workflow_contract_errors(workflows: dict[str, str]) -> list[str]:
          and all(f"            {asset}" in asset_upload.splitlines() for asset in provenance_assets("inputs.version_tag")),
          "shared packaging must use verified Windows binaries and upload all three assets")
     issues.extend(branch_attestation_errors(workflows))
-    issues.extend(scorecard_errors(workflows))
+    issues.extend(scorecard_errors(workflows, scorecard_policy))
     return issues
 
 
@@ -529,14 +529,15 @@ def branch_attestation_errors(workflows: dict[str, str]) -> list[str]:
     return errors
 
 
-def scorecard_errors(workflows: dict[str, str]) -> list[str]:
+def scorecard_errors(workflows: dict[str, str], policy: str) -> list[str]:
     score = workflows.get("scorecard.yml", "")
     ci = workflows.get("scorecard-ci.yml", "")
     errors = []
     events = score.partition("\non:\n")[2].partition("\npermissions:\n")[0]
     if events.splitlines() != ["  schedule:", "    - cron: '17 3 * * 1'", "  workflow_dispatch:"]:
         errors.append("Scorecard: weekly schedule and manual dispatch without PR or push required")
-    if not branch_push_is_scoped(ci, "scorecard-ci.yml"):
+    if (not branch_push_is_scoped(ci, "scorecard-ci.yml")
+            or "      - .github/scorecard-policy.yml" not in ci.splitlines()):
         errors.append("Scorecard CI: push must be scoped to the CI V2 branch and workflow path")
     if not all(token in score for token in (
             "ossf/scorecard-action@4eaacf0543bb3f2c246792bd56e8cdeffafb205a", "publish_results: false")):
@@ -553,32 +554,79 @@ def scorecard_errors(workflows: dict[str, str]) -> list[str]:
         if len(upload) != 1 or not all(token in upload[0] for token in (
                 "name: scorecard-report", "retention-days: 7", "path: scorecard-results.sarif", "if-no-files-found: error")):
             errors.append("Scorecard: bounded private SARIF artifact required")
-    job = workflow_jobs(ci).get("scorecard", "")
-    steps = workflow_steps(job)
-    if (len(steps) != 3 or not steps[0].startswith("name: Install Verified Scorecard CLI\n")
-            or not steps[1].startswith("name: Analyze CI Commit\n")
-            or any("        if:" in step for step in steps)
-            or ci.count("uses:") != 1 or "publish_results:" in ci):
-        errors.append("Scorecard CI: install, scan, and artifact upload must be the only steps")
-    install = steps[0] if steps else ""
-    digest = "3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3"
-    if (not all(token in install for token in (
-            "scorecard_5.7.0_linux_amd64.tar.gz", "https://github.com/ossf/scorecard/releases/download/v5.7.0/${archive}",
-            digest, "sha256sum --check --strict", 'tar -xzf "${archive}" scorecard', "set -euo pipefail"))
-            or install.index("sha256sum --check --strict") > install.index("tar -xzf")):
-        errors.append("Scorecard CI: pinned CLI archive must be checksum verified before extraction")
-    scan = steps[1] if len(steps) > 1 else ""
-    if not all(token in scan for token in (
-            "ENABLE_SARIF: 'true'", "GITHUB_AUTH_TOKEN: ${{ github.token }}", '"${RUNNER_TEMP}/scorecard-v5.7.0/scorecard"',
-            '--repo "https://github.com/${GITHUB_REPOSITORY}"', '--commit "${GITHUB_SHA}" --format sarif > scorecard-results.sarif',
-            "jq -e", "set -euo pipefail")):
-        errors.append("Scorecard CI: scan must use the triggering commit and validate the SARIF")
+    errors.extend(scorecard_ci_execution_errors(ci))
+    # OpenSSF v5.7.0 internal/checkdef/definitions.go marks these checks CommitBased.
+    checks = {"Binary-Artifacts", "CI-Tests", "Code-Review", "Dangerous-Workflow", "License",
+              "Pinned-Dependencies", "Security-Policy", "Token-Permissions", "Vulnerabilities"}
+    entries = [line for line in policy.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    expected = {f"  {check}: {{mode: enforced, score: 10}}" for check in checks}
+    if entries[:2] != ["version: 1", "policies:"] or len(entries[2:]) != len(expected) or set(entries[2:]) != expected:
+        errors.append("Scorecard CI: version 1 policy must cover all nine v5.7.0 commit checks")
     return errors
+
+
+def scorecard_ci_execution_errors(workflow: str) -> list[str]:
+    """Lock the branch job's checkout, executed scripts, and report inputs."""
+    header, _, rest = workflow.partition("\npermissions:\n")
+    permissions, _, job = rest.partition("\njobs:\n")
+    if (header.partition("\non:\n")[0] != "name: Scorecard CI\n"
+            or permissions != "  contents: read\n"
+            or job.partition("    steps:\n")[0].splitlines() != [
+                "  scorecard:", "    name: Read-only CI Commit Report", "    runs-on: ubuntu-latest", "    timeout-minutes: 15"]):
+        return ["Scorecard CI: read-only workflow and runner configuration required"]
+
+    checkout = r'''name: Checkout Scorecard Policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false'''
+    install = r'''name: Install Verified Scorecard CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="${RUNNER_TEMP}/scorecard-v5.7.0"
+          mkdir -p "${work_dir}"
+          cd "${work_dir}"
+          archive=scorecard_5.7.0_linux_amd64.tar.gz
+          curl --fail --silent --show-error --location --output "${archive}" \
+            "https://github.com/ossf/scorecard/releases/download/v5.7.0/${archive}"
+          printf '%s  %s\n' 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3 "${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" scorecard'''
+    scan = r'''name: Analyze CI Commit
+        shell: bash
+        env:
+          ENABLE_SARIF: 'true'
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/scorecard-v5.7.0/scorecard" --repo "https://github.com/${GITHUB_REPOSITORY}" \
+            --commit "${GITHUB_SHA}" --policy .github/scorecard-policy.yml --format sarif > scorecard-results.sarif
+          jq -e '.version == "2.1.0" and (.runs | length > 0)' scorecard-results.sarif > /dev/null'''
+    upload = r'''name: Retain Scorecard Report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: scorecard-report
+          path: scorecard-results.sarif
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true'''
+    expected = (
+        (checkout, "checkout must use the triggering revision without credentials or overrides"),
+        (install, "pinned CLI archive must be checksum verified before extraction"),
+        (scan, "scan must use the triggering commit and tracked policy without narrowing checks, and validate the SARIF"),
+        (upload, "upload must retain only the bounded private SARIF artifact"),
+    )
+    steps = workflow_steps(job)
+    if len(steps) != len(expected):
+        return ["Scorecard CI: checkout, install, scan, and upload are required in that order"]
+    return [f"Scorecard CI: {message}" for step, (required, message) in zip(steps, expected)
+            if step.rstrip("\n") != required]
 
 
 def check_workflow_contracts() -> None:
     workflows = {p.name: p.read_text(encoding="utf-8") for p in (REPO_ROOT / ".github/workflows").glob("*.yml")}
-    for issue in workflow_contract_errors(workflows):
+    policy_path = REPO_ROOT / ".github/scorecard-policy.yml"
+    policy = policy_path.read_text(encoding="utf-8") if policy_path.is_file() else ""
+    for issue in workflow_contract_errors(workflows, policy):
         fail(issue)
 
 
