@@ -25,6 +25,10 @@ out/
 HybridFileXferLauncher/bin/
 HybridFileXferLauncher/obj/
 
+# Local verification outputs
+/v5_planning/evidence/verify_logs/
+/v5_planning/evidence/E_M0B_RAW_16KB_AVD/
+
 # OS files
 .DS_Store
 Thumbs.db
