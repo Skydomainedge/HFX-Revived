@@ -1,0 +1,104 @@
+name: Attestation-only G09 Verification
+
+on:
+  push:
+    branches:
+      - ci/v4.5-0-ci-v2-g08-g09
+    paths:
+      - .github/workflows/attestation-only.yml
+      - .github/workflows/_reusable-package.yml
+      - .github/workflows/_reusable-verify.yml
+      - .github/scripts/check_format_and_governance.py
+      - .github/scripts/test_workflow_contracts.py
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    name: Resolve CI Asset Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version_tag: ${{ steps.version.outputs.version_tag }}
+    steps:
+      - name: Set CI Prerelease Version
+        id: version
+        shell: bash
+        run: echo "version_tag=v0.0.0-ci.${GITHUB_RUN_NUMBER}" >> "${GITHUB_OUTPUT}"
+
+  verify-gate-linux:
+    name: Attestation / Linux Full Clean Verify
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: linux
+      mode: full
+
+  verify-gate-windows:
+    name: Attestation / Windows Full Clean Verify
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: windows
+      mode: full
+      run-pc-tests: true
+
+  package:
+    name: Attestation / Package Verified Assets
+    needs: [metadata, verify-gate-linux, verify-gate-windows]
+    uses: ./.github/workflows/_reusable-package.yml
+    with:
+      version_tag: ${{ needs.metadata.outputs.version_tag }}
+      is_prerelease: true
+      is_dry_run: false
+
+  attest:
+    name: Attestation / Create and Verify Provenance
+    needs: [metadata, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Verified Assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-package
+          path: release-dist
+
+      - name: Validate Final Provenance Subjects
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.metadata.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          cd release-dist
+          apk="HFX-Revived-${VERSION_TAG}-android.apk"
+          zip="HFX-Revived-${VERSION_TAG}-pc-win-x64.zip"
+          test -s "${apk}"
+          test -s "${zip}"
+          test -s SHA256SUMS.txt
+          sha256sum --text "${apk}" "${zip}" | cmp - SHA256SUMS.txt
+
+      - name: Attest Verified Assets
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: |
+            release-dist/HFX-Revived-${{ needs.metadata.outputs.version_tag }}-android.apk
+            release-dist/HFX-Revived-${{ needs.metadata.outputs.version_tag }}-pc-win-x64.zip
+            release-dist/SHA256SUMS.txt
+
+      - name: Verify Final Asset Attestations
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.metadata.outputs.version_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for asset in "HFX-Revived-${VERSION_TAG}-android.apk" "HFX-Revived-${VERSION_TAG}-pc-win-x64.zip" SHA256SUMS.txt; do
+            gh attestation verify "release-dist/${asset}" --repo "${GITHUB_REPOSITORY}" \
+              --source-ref "${GITHUB_REF}" --source-digest "${GITHUB_SHA}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/attestation-only.yml"
+          done
+          echo 'Verified APK, Windows archive, and checksum attestations for this ref and commit.' >> "${GITHUB_STEP_SUMMARY}"

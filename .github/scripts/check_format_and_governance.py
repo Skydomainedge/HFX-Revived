@@ -203,8 +203,8 @@ def check_workflow_supply_chain_and_scripts(wf: Path, lines: list[str]) -> None:
     # 3. Release workflow least-privilege & verify-gate lock
     if wf.name == "release.yml":
         text = "\n".join(lines)
-        if not re.search(r"(?m)^  build-and-publish:\n(?:    .*\n)*?    needs:\s*verify-gate\b", text):
-            fail("release.yml: build-and-publish must strictly declare 'needs: verify-gate'")
+        if not re.search(r"(?m)^  build-and-publish:\n(?:    .*\n)*?    needs: \[verify-gate, package\]", text):
+            fail("release.yml: build-and-publish must depend on verify-gate and package")
         write_jobs = re.findall(r"(?m)^  ([a-zA-Z0-9_-]+):\n(?:    .*\n)*?      contents:\s*write\b", text)
         if write_jobs != ["build-and-publish"]:
             fail(f"release.yml: contents:write must be granted ONLY to build-and-publish (found: {write_jobs})")
@@ -228,11 +228,16 @@ def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> N
         calls = [line.partition(":")[2].strip() for line in body if line.startswith("    uses:")]
         if calls:
             target = REPO_ROOT / calls[0].removeprefix("./")
-            if calls != ["./.github/workflows/_reusable-verify.yml"] or not target.is_file():
-                fail(f"{rel(wf)}: job {job} must resolve to the checked local verification workflow")
+            package_call = wf.name in ("release.yml", "attestation-only.yml") and job == "package"
+            callee = "_reusable-package.yml" if package_call else "_reusable-verify.yml"
+            if calls != [f"./.github/workflows/{callee}"] or not target.is_file():
+                fail(f"{rel(wf)}: job {job} must resolve to the checked local workflow {callee}")
             elif "  workflow_call:" not in target.read_text(encoding="utf-8"):
                 fail(f"{rel(wf)}: job {job} target must declare workflow_call")
-            if any(line.startswith(("    timeout-minutes:", "    runs-on:", "    steps:", "    secrets:")) for line in body):
+            invalid_keys = ("    timeout-minutes:", "    runs-on:", "    steps:")
+            if not (wf.name == "release.yml" and package_call):
+                invalid_keys += ("    secrets:",)
+            if any(line.startswith(invalid_keys) for line in body):
                 fail(f"{rel(wf)}: job {job} local call contains invalid execution keys or secrets")
             continue
         timeouts = [line.partition(":")[2].split("#", 1)[0].strip()
@@ -276,7 +281,7 @@ def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> N
             actual = set(inputs.get("packages", "").split())
             if actual != expected:
                 fail(f"{rel(wf)}: Android SDK packages must match catalog: {sorted(expected)}; got {sorted(actual)}")
-    if wf.name in ("_reusable-verify.yml", "release.yml") and not android_steps:
+    if wf.name in ("_reusable-verify.yml", "_reusable-package.yml") and not android_steps:
         fail(f"{rel(wf)}: missing explicit Android SDK setup packages")
 
 
@@ -304,12 +309,24 @@ def workflow_contract_errors(workflows: dict[str, str]) -> list[str]:
     ci = workflow_jobs(workflows.get("ci.yml", ""))
     release = workflow_jobs(workflows.get("release.yml", ""))
     shared = workflow_jobs(workflows.get("_reusable-verify.yml", ""))
+    release_text = workflows.get("release.yml", "")
+    release_push = release_text.partition("  push:\n")[2].partition("  workflow_dispatch:")[0]
+    need(release_push.splitlines() == ["    tags:", "      - 'v[0-9]+.[0-9]+.[0-9]+'", "      - 'v[0-9]+.[0-9]+.[0-9]+-*'"],
+         "release: tag-only push trigger must be preserved")
+    need(not re.search(r"(?m)^  (workflow_call|pull_request|pull_request_target|workflow_run):", release_text),
+         "release: publication workflow must only support tags and manual dispatch")
+    legal_writes = {
+        ("release.yml", "build-and-publish"): {"contents", "id-token", "attestations"},
+        ("attestation-only.yml", "attest"): {"id-token", "attestations"},
+        ("pr-governance.yml", "auto-label"): {"pull-requests"},
+    }
     for filename, text in workflows.items():
-        need(not re.search(r"(?m)^  [\w-]+: write$", text), f"{filename}: global write grant forbidden")
+        need(not re.search(r"(?m)^(?:  [\w-]+: write|permissions: write-all)\s*(?:#.*)?$", text),
+             f"{filename}: global write grant forbidden")
         for job_id, body in workflow_jobs(text).items():
-            grants = re.findall(r"(?m)^      (contents|id-token|attestations): write$", body)
-            need(not grants or (filename == "release.yml" and job_id == "build-and-publish"
-                                and set(grants) <= {"contents", "id-token", "attestations"}),
+            grants = set(re.findall(r"(?m)^      ([\w-]+): write\s*(?:#.*)?$", body))
+            need(not re.search(r"(?m)^    permissions: write-all\b", body)
+                 and grants <= legal_writes.get((filename, job_id), set()),
                  f"{filename}/{job_id}: unsafe write grant")
     for name in ("module-build-test", "windows-verify"):
         need("uses: ./.github/workflows/_reusable-verify.yml" in ci.get(name, ""), f"CI {name}: missing local call")
@@ -375,30 +392,188 @@ def workflow_contract_errors(workflows: dict[str, str]) -> list[str]:
     need(bool(engine) and "        if:" not in engine and ":pc-engine:shadowJar" in engine, "Windows: unconditional engine JAR required")
     pc = next((t for t in workflow_steps(windows) if "id: windows_tests\n" in t), "")
     need("if: ${{ inputs.run-pc-tests }}" in pc, "Windows: selective PC tests lost")
+    package_call = release.get("package", "")
     publish = release.get("build-and-publish", "")
-    need("verified-win11-launcher" in windows and "verified-win11-launcher" in publish, "release: verified launcher contract missing")
-    need("needs: verify-gate" in publish, "release: publisher gate missing")
+    need("    needs: verify-gate" in package_call.splitlines()
+         and "    uses: ./.github/workflows/_reusable-package.yml" in package_call.splitlines(),
+         "release: package must follow the full verification gate")
+    need("    needs: [verify-gate, package]" in publish.splitlines() and not re.search(r"(?m)^    if:", publish),
+         "release: publisher gate and package required")
+    signing_inputs = ("ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
+    for key in signing_inputs:
+        need(f"      {key}: ${{{{ secrets.{key} }}}}" in package_call.splitlines(),
+             f"release: signing input {key} must be preserved")
     for grant in ("contents", "id-token", "attestations"):
-        need(f"      {grant}: write" in publish, f"release: missing {grant} permission")
+        need(f"      {grant}: write" in publish.splitlines(), f"release: missing {grant} permission")
+    issues.extend(provenance_workflow_errors(publish, "release", "needs.verify-gate.outputs.version_tag"))
     steps = workflow_steps(publish)
-    attest = [t for t in steps if "uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a" in t]
-    publication = [t for t in steps if "uses: softprops/action-gh-release@" in t]
-    need(len(attest) == len(publication) == 1, "release: one pinned attestation and publication required")
-    if attest and publication:
-        for subject in ("release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-android.apk",
-                        "release-dist/HFX-Revived-${{ needs.verify-gate.outputs.version_tag }}-pc-win-x64.zip", "release-dist/SHA256SUMS.txt"):
-            need(subject in attest[0], f"release: missing provenance subject {subject}")
-        for step in (attest[0], publication[0]):
-            need("if: ${{ needs.verify-gate.outputs.is_dry_run != 'true' }}" in step, "release: dry-run must skip external publication")
-        need(publish.index("Package PC Win-x64") < publish.index(attest[0]) < publish.index(publication[0]), "release: provenance order incorrect")
-        need("continue-on-error:" not in publish, "release: provenance must fail closed")
-    score = workflows.get("scorecard.yml", "")
-    need("cron: '17 3 * * 1'" in score and "pull_request" not in score, "Scorecard: weekly schedule without PR required")
-    need("ossf/scorecard-action@4eaacf0543bb3f2c246792bd56e8cdeffafb205a" in score and "publish_results: false" in score,
-         "Scorecard: pinned private report required")
-    need("contents: read" in score and not re.search(r"\bwrite\b|secrets\.|token:", score), "Scorecard: read-only token without PAT required")
-    need("retention-days: 7" in score and "path: scorecard-results.sarif" in score, "Scorecard: bounded artifact required")
+    publication = [step for step in steps if "uses: softprops/action-gh-release@" in step]
+    build_guard = "needs.verify-gate.outputs.is_dry_run == 'false'"
+    publication_guard = build_guard + " && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))"
+    need(len(publication) == 1 and f"        if: ${{{{ {publication_guard} }}}}" in publication[0].splitlines(),
+         "release: dry-run must skip publication and release refs must be enforced")
+    if publication and "name: Attest Final Release Assets" in publish:
+        need(publish.index("name: Attest Final Release Assets") < publish.index(publication[0]),
+             "release: provenance must precede publication")
+
+    package_text = workflows.get("_reusable-package.yml", "")
+    package_jobs = workflow_jobs(package_text)
+    package = package_jobs.get("package", "")
+    need(set(package_jobs) == {"package"} and "\non:\n  workflow_call:\n" in package_text
+         and "\npermissions:\n  contents: read\n" in package_text
+         and "    permissions:" not in package and "continue-on-error:" not in package
+         and "    if:" not in package and "action-gh-release" not in package,
+         "shared packaging must only run as a read-only reusable workflow")
+    need(not re.search(r"\bneeds\.", package), "shared packaging must use reusable workflow inputs without caller job references")
+    for key in signing_inputs:
+        need(f"      {key}:\n        required: false" in package_text
+             and f"          {key}: ${{{{ secrets.{key} }}}}" in package.splitlines(),
+             f"shared packaging must receive {key} as an optional caller secret")
+    asset_upload = next((step for step in workflow_steps(package) if step.startswith("name: Upload Verified Assets\n")), "")
+    need("verified-win11-launcher" in windows and "verified-win11-launcher" in package
+         and "cache-disabled: true" in package and "name: verified-package" in asset_upload
+         and "if-no-files-found: error" in asset_upload and "        if:" not in asset_upload
+         and all(f"            {asset}" in asset_upload.splitlines() for asset in provenance_assets("inputs.version_tag")),
+         "shared packaging must use verified Windows binaries and upload all three assets")
+    issues.extend(branch_attestation_errors(workflows))
+    issues.extend(scorecard_errors(workflows))
     return issues
+
+
+def provenance_assets(version_source: str) -> tuple[str, ...]:
+    prefix = f"release-dist/HFX-Revived-${{{{ {version_source} }}}}"
+    return (f"{prefix}-android.apk", f"{prefix}-pc-win-x64.zip", "release-dist/SHA256SUMS.txt")
+
+
+def provenance_workflow_errors(job: str, label: str, version_source: str) -> list[str]:
+    steps = workflow_steps(job)
+    actions = {
+        "download": [step for step in steps if "uses: actions/download-artifact@" in step
+                     and "name: verified-package" in step and "path: release-dist" in step],
+        "validation": [step for step in steps if step.startswith("name: Validate Final Provenance Subjects\n")],
+        "attestation": [step for step in steps if
+                        "uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a" in step],
+    }
+    if any(len(matches) != 1 for matches in actions.values()):
+        return [f"{label}: package download, subject validation and pinned attestation required"]
+    download, validation, attestation = (matches[0] for matches in actions.values())
+    errors = []
+    if not steps.index(download) < steps.index(validation) < steps.index(attestation):
+        errors.append(f"{label}: assets must be downloaded and validated before attestation")
+    for subject in provenance_assets(version_source):
+        if f"            {subject}" not in attestation.splitlines():
+            errors.append(f"{label}: missing provenance subject {subject}")
+    for command in ('test -s "${apk}"', 'test -s "${zip}"', 'test -s SHA256SUMS.txt',
+                    'sha256sum --text "${apk}" "${zip}" | cmp - SHA256SUMS.txt'):
+        if command not in validation:
+            errors.append(f"{label}: checksum validation missing {command}")
+    guard = "        if: ${{ needs.verify-gate.outputs.is_dry_run == 'false' }}"
+    if label == "release":
+        if any(guard not in step.splitlines() for step in (validation, attestation)):
+            errors.append("release: dry-run must skip attestation and subject validation")
+    elif any("        if:" in step for step in (download, validation, attestation)):
+        errors.append(f"{label}: provenance steps must run unconditionally after prerequisites succeed")
+    if "continue-on-error:" in job or "          set -euo pipefail" not in validation.splitlines():
+        errors.append(f"{label}: provenance must fail closed")
+    return errors
+
+
+def branch_push_is_scoped(text: str, workflow: str) -> bool:
+    events = text.partition("\non:\n")[2].partition("\npermissions:\n")[0]
+    scope, _, paths = events.partition("    paths:\n")
+    return (scope.splitlines() == ["  push:", "    branches:", "      - ci/v4.5-0-ci-v2-g08-g09"]
+            and f"      - .github/workflows/{workflow}" in paths.splitlines()
+            and all(path.startswith("      - .github/") for path in paths.splitlines() if path))
+
+
+def branch_attestation_errors(workflows: dict[str, str]) -> list[str]:
+    text = workflows.get("attestation-only.yml", "")
+    jobs = workflow_jobs(text)
+    required = {"metadata", "verify-gate-linux", "verify-gate-windows", "package", "attest"}
+    errors = []
+    if not branch_push_is_scoped(text, "attestation-only.yml"):
+        errors.append("attestation-only workflow trigger must be scoped to the CI V2 branch and workflow path")
+    if (set(jobs) != required or "\npermissions:\n  contents: read\n" not in text
+            or re.search(r"(?m)^    (if|continue-on-error|secrets):", text)
+            or any(token in text for token in ("secrets.", "action-gh-release", "gh release", "./.github/workflows/release.yml"))):
+        errors.append("attestation-only workflow must have no signing secrets, publication, or skipped prerequisites")
+    for target in ("linux", "windows"):
+        body = jobs.get(f"verify-gate-{target}", "").splitlines()
+        if not all(line in body for line in ("    uses: ./.github/workflows/_reusable-verify.yml",
+                                            f"      target: {target}", "      mode: full")):
+            errors.append(f"attestation-only: {target} full verification required")
+        if target == "windows" and "      run-pc-tests: true" not in body:
+            errors.append("attestation-only: Windows full PC tests must be enabled")
+    package = jobs.get("package", "").splitlines()
+    if not all(line in package for line in ("    needs: [metadata, verify-gate-linux, verify-gate-windows]",
+                                           "    uses: ./.github/workflows/_reusable-package.yml",
+                                           "      version_tag: ${{ needs.metadata.outputs.version_tag }}",
+                                           "      is_prerelease: true", "      is_dry_run: false")):
+        errors.append("attestation-only: package must follow both verification gates and use CI prerelease inputs")
+    attest = jobs.get("attest", "")
+    attest_permissions = attest.partition("    permissions:\n")[2].partition("    steps:\n")[0]
+    if ("    needs: [metadata, package]" not in attest.splitlines()
+            or attest_permissions.splitlines() != ["      contents: read", "      id-token: write", "      attestations: write"]
+            or any(re.search(r"(?m)^    permissions:", jobs.get(job, "")) for job in required - {"attest"})):
+        errors.append("attestation-only: restricted attest job must follow packaging")
+    errors.extend(provenance_workflow_errors(attest, "attestation-only", "needs.metadata.outputs.version_tag"))
+    verify = next((step for step in workflow_steps(attest) if step.startswith("name: Verify Final Asset Attestations\n")), "")
+    if (not verify or "        if:" in verify or "subject-path:" not in attest
+            or attest.index("subject-path:") > attest.index(verify) or not all(token in verify for token in (
+                "set -euo pipefail",
+                'gh attestation verify "release-dist/${asset}" --repo "${GITHUB_REPOSITORY}"',
+                '--source-ref "${GITHUB_REF}" --source-digest "${GITHUB_SHA}"',
+                '--signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/attestation-only.yml"',
+                'for asset in "HFX-Revived-${VERSION_TAG}-android.apk" "HFX-Revived-${VERSION_TAG}-pc-win-x64.zip" SHA256SUMS.txt; do'))):
+        errors.append("attestation-only: verify all subjects with the source ref, SHA and signer workflow")
+    return errors
+
+
+def scorecard_errors(workflows: dict[str, str]) -> list[str]:
+    score = workflows.get("scorecard.yml", "")
+    ci = workflows.get("scorecard-ci.yml", "")
+    errors = []
+    events = score.partition("\non:\n")[2].partition("\npermissions:\n")[0]
+    if events.splitlines() != ["  schedule:", "    - cron: '17 3 * * 1'", "  workflow_dispatch:"]:
+        errors.append("Scorecard: weekly schedule and manual dispatch without PR or push required")
+    if not branch_push_is_scoped(ci, "scorecard-ci.yml"):
+        errors.append("Scorecard CI: push must be scoped to the CI V2 branch and workflow path")
+    if not all(token in score for token in (
+            "ossf/scorecard-action@4eaacf0543bb3f2c246792bd56e8cdeffafb205a", "publish_results: false")):
+        errors.append("Scorecard: pinned private report required")
+    for text in (score, ci):
+        if ("\npermissions:\n  contents: read\n" not in text
+                or re.search(r"\bwrite\b|secrets\.|repo_token:|upload-sarif|continue-on-error:", text)):
+            errors.append("Scorecard: read-only token without PAT or external publication required")
+        jobs = workflow_jobs(text)
+        job = jobs.get("scorecard", "")
+        if set(jobs) != {"scorecard"} or re.search(r"(?m)^    permissions:", job):
+            errors.append("Scorecard: a single read-only report job required")
+        upload = [step for step in workflow_steps(job) if "uses: actions/upload-artifact@" in step]
+        if len(upload) != 1 or not all(token in upload[0] for token in (
+                "name: scorecard-report", "retention-days: 7", "path: scorecard-results.sarif", "if-no-files-found: error")):
+            errors.append("Scorecard: bounded private SARIF artifact required")
+    job = workflow_jobs(ci).get("scorecard", "")
+    steps = workflow_steps(job)
+    if (len(steps) != 3 or not steps[0].startswith("name: Install Verified Scorecard CLI\n")
+            or not steps[1].startswith("name: Analyze CI Commit\n")
+            or any("        if:" in step for step in steps)
+            or ci.count("uses:") != 1 or "publish_results:" in ci):
+        errors.append("Scorecard CI: install, scan, and artifact upload must be the only steps")
+    install = steps[0] if steps else ""
+    digest = "3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3"
+    if (not all(token in install for token in (
+            "scorecard_5.7.0_linux_amd64.tar.gz", "https://github.com/ossf/scorecard/releases/download/v5.7.0/${archive}",
+            digest, "sha256sum --check --strict", 'tar -xzf "${archive}" scorecard', "set -euo pipefail"))
+            or install.index("sha256sum --check --strict") > install.index("tar -xzf")):
+        errors.append("Scorecard CI: pinned CLI archive must be checksum verified before extraction")
+    scan = steps[1] if len(steps) > 1 else ""
+    if not all(token in scan for token in (
+            "ENABLE_SARIF: 'true'", "GITHUB_AUTH_TOKEN: ${{ github.token }}", '"${RUNNER_TEMP}/scorecard-v5.7.0/scorecard"',
+            '--repo "https://github.com/${GITHUB_REPOSITORY}"', '--commit "${GITHUB_SHA}" --format sarif > scorecard-results.sarif',
+            "jq -e", "set -euo pipefail")):
+        errors.append("Scorecard CI: scan must use the triggering commit and validate the SARIF")
+    return errors
 
 
 def check_workflow_contracts() -> None:

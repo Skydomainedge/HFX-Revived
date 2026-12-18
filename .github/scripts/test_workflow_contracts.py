@@ -2,6 +2,7 @@
 import contextlib
 import io
 import fnmatch
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -45,7 +46,7 @@ class WorkflowContracts(unittest.TestCase):
                     "needs: [changes, lint-and-audit]", "gate dependencies")
 
     def test_missing_release_gate(self):
-        self.reject("release.yml", "needs: verify-gate\n", "needs: verify-metadata\n", "publisher gate")
+        self.reject("release.yml", "needs: [verify-gate, package]", "needs: verify-gate", "publisher gate")
 
     def test_missing_windows_full_gate(self):
         self.reject("release.yml", "needs: [verify-metadata, verify-gate-linux, verify-gate-windows]",
@@ -86,18 +87,184 @@ class WorkflowContracts(unittest.TestCase):
                 self.reject("release.yml", "            " + token, "            removed", "missing provenance subject")
 
     def test_dry_run_attestation(self):
-        self.reject("release.yml", "name: Attest Final Release Assets\n        if: ${{ needs.verify-gate.outputs.is_dry_run != 'true' }}",
-                    "name: Attest Final Release Assets\n        if: always()", "dry-run")
+        self.reject("release.yml", "name: Attest Final Release Assets\n        if: ${{ needs.verify-gate.outputs.is_dry_run == 'false' }}",
+                    "name: Attest Final Release Assets\n        if: always()", "dry-run must skip attestation")
 
     def test_dry_run_publication(self):
-        self.reject("release.yml", "name: Publish Controlled GitHub Release (Draft by Default)\n        if: ${{ needs.verify-gate.outputs.is_dry_run != 'true' }}",
-                    "name: Publish Controlled GitHub Release (Draft by Default)\n        if: always()", "dry-run")
+        self.reject("release.yml", "is_dry_run == 'false' && (github.ref", "(github.ref", "dry-run must skip publication")
+
+    def test_publication_ref_guard(self):
+        self.reject("release.yml", " && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))",
+                    "", "release refs must be enforced")
 
     def test_attestation_failure_not_ignored(self):
         self.reject("release.yml", "name: Attest Final Release Assets", "continue-on-error: true\n        name: Attest Final Release Assets", "fail closed")
 
+    def test_attestation_only_branch_is_scoped_and_cannot_publish(self):
+        release = self.workflows["release.yml"]
+        push = release.partition("  push:\n")[2].partition("  workflow_dispatch:")[0]
+        caller = self.workflows["attestation-only.yml"]
+        caller_push = caller.partition("  push:\n")[2].partition("\njobs:")[0]
+        self.assertIn("      - 'v[0-9]+.[0-9]+.[0-9]+'", push)
+        self.assertIn("      - 'v[0-9]+.[0-9]+.[0-9]+-*'", push)
+        self.assertNotIn("branches:", push)
+        self.assertIn("      - ci/v4.5-0-ci-v2-g08-g09", caller_push)
+        self.assertIn("uses: ./.github/workflows/_reusable-package.yml", caller)
+        self.assertNotIn("uses: ./.github/workflows/release.yml", caller)
+        self.assertNotIn("contents: write", caller)
+        self.assertNotIn("action-gh-release", caller)
+        self.assertNotIn("secrets:", caller)
+
+    def test_release_tag_trigger_cannot_gain_branch_filters(self):
+        self.reject("release.yml", "      - 'v[0-9]+.[0-9]+.[0-9]+-*'\n  workflow_dispatch:",
+                    "      - 'v[0-9]+.[0-9]+.[0-9]+-*'\n    branches:\n      - ci/test\n  workflow_dispatch:",
+                    "release: tag-only push trigger")
+
+    def test_attestation_only_caller_branch_is_enforced(self):
+        for branches in ("      - ci/other", "      - ci/v4.5-0-ci-v2-g08-g09\n      - ci/**"):
+            with self.subTest(branches=branches):
+                self.reject("attestation-only.yml", "      - ci/v4.5-0-ci-v2-g08-g09",
+                            branches, "attestation-only workflow trigger")
+
+    def test_attestation_only_caller_inputs_are_enforced(self):
+        self.reject("attestation-only.yml", "      is_prerelease: true", "      is_prerelease: false",
+                    "both verification gates and use CI prerelease inputs")
+        self.reject("attestation-only.yml", "      run-pc-tests: true", "      run-pc-tests: false",
+                    "Windows full PC tests must be enabled")
+        self.reject("attestation-only.yml", "needs: [metadata, verify-gate-linux, verify-gate-windows]",
+                    "needs: [metadata, verify-gate-linux]", "both verification gates")
+        self.reject("attestation-only.yml", "      mode: full", "      mode: fast", "linux full verification required")
+        self.reject("attestation-only.yml", "needs: [metadata, package]", "needs: metadata",
+                    "restricted attest job must follow packaging")
+
+    def test_attestation_only_cannot_gain_write_access_or_secrets(self):
+        self.reject("attestation-only.yml", "      contents: read", "      contents: write", "unsafe write grant")
+        self.reject("attestation-only.yml", "      id-token: write", "      id-token: write\n      packages: write", "unsafe write grant")
+        self.reject("attestation-only.yml", "    uses: ./.github/workflows/_reusable-package.yml",
+                    "    uses: ./.github/workflows/_reusable-package.yml\n    secrets: inherit", "no signing secrets")
+        self.reject("_reusable-package.yml", "  contents: read", "  contents: write", "global write grant")
+        self.reject("_reusable-package.yml", "name: Upload Verified Assets\n        uses: actions/upload-artifact",
+                    "name: Upload Verified Assets\n        uses: softprops/action-gh-release", "read-only reusable workflow")
+
+    def test_shared_package_signing_uses_only_optional_caller_secrets(self):
+        self.reject("_reusable-package.yml", "${{ secrets.ANDROID_KEYSTORE_BASE64 }}",
+                    "${{ needs.verify-gate.outputs.is_attestation_only == 'false' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}",
+                    "without caller job references")
+        self.reject("_reusable-package.yml", "      ANDROID_KEYSTORE_BASE64:\n        required: false",
+                    "      ANDROID_KEYSTORE_BASE64:\n        required: true", "as an optional caller secret")
+
+    def test_attestation_only_verify_requires_bound_identity(self):
+        for flag in ("--source-ref", "--source-digest", "--signer-workflow"):
+            with self.subTest(flag=flag):
+                self.reject("attestation-only.yml", flag, "--removed", "source ref, SHA and signer workflow")
+
+    def test_release_metadata_routes_existing_release_events(self):
+        job = governance.workflow_jobs(self.workflows["release.yml"])["verify-metadata"]
+        script = self.step_script(job, "Resolve & Validate Release Metadata")
+        branch = "ci/v4.5-0-ci-v2-g08-g09"
+        push = dict(EVENT_NAME="push", REF_FULL=f"refs/heads/{branch}", REF_NAME=branch,
+                    INPUT_DRY_RUN="false", INPUT_TAG="", INPUT_PUBLISH_MODE="")
+        tag = dict(push, REF_FULL="refs/tags/v4.5.0", REF_NAME="v4.5.0")
+        dispatch = dict(push, EVENT_NAME="workflow_dispatch", INPUT_TAG="v0.0.0-dryrun",
+                        INPUT_DRY_RUN="true", INPUT_PUBLISH_MODE="draft")
+        cases = ((tag, ("v4.5.0", "false", "true")),
+                 (dispatch, ("v0.0.0-dryrun", "true", "true")),
+                 (dict(dispatch, REF_FULL="refs/heads/main", INPUT_DRY_RUN="false", INPUT_PUBLISH_MODE="published"),
+                  ("v0.0.0-dryrun", "false", "false")))
+        for inputs, expected in cases:
+            with self.subTest(inputs=inputs):
+                result, output = self.run_bash(script, inputs)
+                self.assertEqual(0, result.returncode, result.stderr)
+                keys = ("version_tag", "is_dry_run", "is_draft")
+                self.assertEqual(expected, tuple(output[key] for key in keys))
+        for inputs in (push, dict(dispatch, INPUT_DRY_RUN="false"), dict(tag, REF_NAME="main")):
+            with self.subTest(inputs=inputs):
+                result, output = self.run_bash(script, inputs)
+                self.assertNotEqual(0, result.returncode)
+                self.assertEqual({}, output)
+
+    def test_provenance_requires_both_assets_and_their_checksums(self):
+        job = governance.workflow_jobs(self.workflows["attestation-only.yml"])["attest"]
+        script = 'cd "$TEST_DIR"\n' + self.step_script(job, "Validate Final Provenance Subjects")
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "release-dist"
+            bundle.mkdir()
+            apk = bundle / "HFX-Revived-v0.0.0-ci.17-android.apk"
+            archive = bundle / "HFX-Revived-v0.0.0-ci.17-pc-win-x64.zip"
+            checksums = bundle / "SHA256SUMS.txt"
+            assets = {apk: b"apk fixture", archive: b"zip fixture"}
+            manifest = "".join(f"{hashlib.sha256(data).hexdigest()}  {asset.name}\n" for asset, data in assets.items())
+            fixtures = {**assets, checksums: manifest.encode("ascii")}
+            context = dict(TEST_DIR=Path(directory).as_posix(), VERSION_TAG="v0.0.0-ci.17")
+            for asset, data in fixtures.items():
+                asset.write_bytes(data)
+            result, _ = self.run_bash(script, context)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            for asset, data in fixtures.items():
+                with self.subTest(missing=asset.name):
+                    asset.unlink()
+                    self.assertNotEqual(0, self.run_bash(script, context)[0].returncode)
+                    asset.write_bytes(data)
+            checksums.write_bytes(manifest.splitlines(keepends=True)[0].encode("ascii"))
+            self.assertNotEqual(0, self.run_bash(script, context)[0].returncode)
+
+    def test_attestation_only_verifies_each_subject_and_propagates_failure(self):
+        job = governance.workflow_jobs(self.workflows["attestation-only.yml"])["attest"]
+        script = self.step_script(job, "Verify Final Asset Attestations")
+        mock_gh = '''gh() {
+          [[ "$1 $2 $4 $5 $6 $7 $8 $9" == "attestation verify --repo $GITHUB_REPOSITORY --source-ref $GITHUB_REF --source-digest $GITHUB_SHA" ]] || return 99
+          [[ "$3" != "$FAIL_ASSET" ]] || return 42
+          printf '%s=verified\n' "$3" >> "$GITHUB_OUTPUT"
+        }
+        '''
+        context = dict(VERSION_TAG="v0.0.0-ci.17", GITHUB_REPOSITORY="example/hfx",
+                       GITHUB_REF="refs/heads/ci/v4.5-0-ci-v2-g08-g09", GITHUB_SHA="1" * 40, FAIL_ASSET="")
+        assets = ["release-dist/HFX-Revived-v0.0.0-ci.17-android.apk",
+                  "release-dist/HFX-Revived-v0.0.0-ci.17-pc-win-x64.zip", "release-dist/SHA256SUMS.txt"]
+        result, output = self.run_bash(mock_gh + script, context)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(assets, list(output))
+        for index, asset in enumerate(assets):
+            with self.subTest(asset=asset):
+                result, output = self.run_bash(mock_gh + script, dict(context, FAIL_ASSET=asset))
+                self.assertEqual(42, result.returncode, result.stderr)
+                self.assertEqual(assets[:index], list(output))
+
     def test_scorecard_external_publication(self):
         self.reject("scorecard.yml", "publish_results: false", "publish_results: true", "private report")
+
+    def test_scorecard_push_is_branch_and_path_scoped(self):
+        scorecard = self.workflows["scorecard-ci.yml"]
+        self.assertTrue(governance.branch_push_is_scoped(scorecard, "scorecard-ci.yml"))
+        self.assertNotIn("  push:", self.workflows["scorecard.yml"])
+        self.reject("scorecard-ci.yml", "      - ci/v4.5-0-ci-v2-g08-g09", "      - ci/**", "push must be scoped")
+
+    def test_scorecard_ci_pins_archive_and_source_commit(self):
+        self.reject("scorecard-ci.yml", "sha256sum --check --strict", "cat", "checksum verified before extraction")
+        self.reject("scorecard-ci.yml", '--commit "${GITHUB_SHA}"', '--commit HEAD', "triggering commit")
+        self.reject("scorecard-ci.yml", "uses: actions/upload-artifact@", "uses: github/codeql-action/upload-sarif@",
+                    "without PAT or external publication")
+        self.reject("scorecard-ci.yml", "contents: read", "contents: write", "read-only token")
+
+    def test_scorecard_ci_stops_before_extracting_unverified_archive(self):
+        job = governance.workflow_jobs(self.workflows["scorecard-ci.yml"])["scorecard"]
+        install = self.step_script(job, "Install Verified Scorecard CLI")
+        mocks = r'''curl() { return 0; }
+        sha256sum() {
+          read -r digest asset
+          [[ "$digest" == '3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3' ]] || return 97
+          [[ "$asset" == 'scorecard_5.7.0_linux_amd64.tar.gz' ]] || return 98
+          return "$CHECKSUM_EXIT"
+        }
+        tar() { printf 'extracted=true\n' >> "$GITHUB_OUTPUT"; }
+        '''
+        with tempfile.TemporaryDirectory() as directory:
+            for checksum_exit in (0, 42):
+                with self.subTest(checksum_exit=checksum_exit):
+                    values = dict(RUNNER_TEMP=Path(directory).as_posix(), CHECKSUM_EXIT=str(checksum_exit))
+                    result, output = self.run_bash(mocks + install, values)
+                    self.assertEqual(checksum_exit, result.returncode, result.stderr)
+                    self.assertEqual({} if checksum_exit else {"extracted": "true"}, output)
 
     def test_scorecard_pr_trigger(self):
         self.reject("scorecard.yml", "  workflow_dispatch:", "  pull_request:", "without PR")

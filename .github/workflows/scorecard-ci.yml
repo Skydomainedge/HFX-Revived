@@ -1,0 +1,52 @@
+name: Scorecard CI
+
+on:
+  push:
+    branches:
+      - ci/v4.5-0-ci-v2-g08-g09
+    paths:
+      - .github/workflows/scorecard-ci.yml
+      - .github/scripts/check_format_and_governance.py
+      - .github/scripts/test_workflow_contracts.py
+
+permissions:
+  contents: read
+
+jobs:
+  scorecard:
+    name: Read-only CI Commit Report
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install Verified Scorecard CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          work_dir="${RUNNER_TEMP}/scorecard-v5.7.0"
+          mkdir -p "${work_dir}"
+          cd "${work_dir}"
+          archive=scorecard_5.7.0_linux_amd64.tar.gz
+          curl --fail --silent --show-error --location --output "${archive}" \
+            "https://github.com/ossf/scorecard/releases/download/v5.7.0/${archive}"
+          printf '%s  %s\n' 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3 "${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" scorecard
+
+      - name: Analyze CI Commit
+        shell: bash
+        env:
+          ENABLE_SARIF: 'true'
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/scorecard-v5.7.0/scorecard" --repo "https://github.com/${GITHUB_REPOSITORY}" \
+            --commit "${GITHUB_SHA}" --format sarif > scorecard-results.sarif
+          jq -e '.version == "2.1.0" and (.runs | length > 0)' scorecard-results.sarif > /dev/null
+
+      - name: Retain Scorecard Report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: scorecard-report
+          path: scorecard-results.sarif
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
