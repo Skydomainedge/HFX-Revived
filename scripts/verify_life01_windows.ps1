@@ -28,6 +28,10 @@ $sentinel = $null
 function Start-OwnedProcess([string]$File, [string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new($File)
     $info.UseShellExecute = $false
+    # The launcher passes its environment to the engine child. Keep this fixture process-local.
+    if ($File -eq $java -or $File -eq $Launcher) {
+        $info.Environment['HFX_LIFE01_LOOPBACK_QR'] = '1'
+    }
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
@@ -213,6 +217,9 @@ try {
                 if ([int]$endpoint.pid -ne $engine.Id) { throw 'TCP endpoint PID mismatch' }
                 $ports += ([uri]$endpoint.endpoint).Port
                 $pair = Invoke-TcpRpc $endpoint 'pair.start_qr' 1
+            }
+            if (@($pair.ips).Count -ne 1 -or $pair.ips[0] -ne '127.0.0.1') {
+                throw 'LIFE-01 expected a loopback QR candidate'
             }
             $ports += [int]$pair.port
             if ($pair.port -le 0 -or -not [IO.File]::Exists($pair.qrPngPath)) { throw 'Real QR pairing was not ready' }

@@ -2,6 +2,7 @@ package top.weixiansen574.hybridfilexfer.pc.engine;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.UUID;
 
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcDtos;
@@ -88,6 +89,13 @@ public final class PcEngineMain {
         }
     }
 
+    // Hosted LIFE-01 VMs may only have virtual NICs excluded by normal discovery.
+    static void configureLifecyclePairing(PcEngineRuntime.EngineConfig cfg, String optIn) {
+        if ("1".equals(optIn)) {
+            cfg.overrideQrCandidateIps = Collections.singletonList("127.0.0.1");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         EngineArgs parsed = EngineArgs.parse(args);
 
@@ -113,6 +121,7 @@ public final class PcEngineMain {
         cfg.enableMdns = !parsed.disableMdns;
         cfg.trustedPeersPath = parsed.trustedPeersPath;
         cfg.qrTempDir = parsed.qrTempDir;
+        configureLifecyclePairing(cfg, System.getenv("HFX_LIFE01_LOOPBACK_QR"));
 
         int exitCode = 0;
         try (PcEngineRuntime runtime = new PcEngineRuntime(cfg)) {

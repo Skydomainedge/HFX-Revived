@@ -67,6 +67,8 @@ public class WifiDropAndDisconnectRecoveryTest {
         private final AtomicBoolean frozen = new AtomicBoolean(false);
         private final AtomicBoolean forwardDataToTarget = new AtomicBoolean(true);
         private final Object faultLock = new Object();
+        private final CountDownLatch partialHeaderSent = new CountDownLatch(1);
+        private volatile boolean splitFirstHeader;
         private final List<SocketChannel> clientSockets = new CopyOnWriteArrayList<>();
         private final List<SocketChannel> serverSockets = new CopyOnWriteArrayList<>();
         private final CountDownLatch firstPairEstablished = new CountDownLatch(1);
@@ -154,6 +156,8 @@ public class WifiDropAndDisconnectRecoveryTest {
                         }
                         if (n > 0 && forwardDataToTarget.get()) {
                             buf.flip();
+                            boolean split = splitFirstHeader && serverSockets.contains(src);
+                            if (split) buf.limit(1);
                             while (buf.hasRemaining() && !frozen.get()) {
                                 int written;
                                 synchronized (faultLock) {
@@ -161,6 +165,10 @@ public class WifiDropAndDisconnectRecoveryTest {
                                     written = dst.write(buf);
                                 }
                                 if (written == 0) Thread.sleep(1L);
+                            }
+                            if (split && !buf.hasRemaining()) {
+                                blackholeBothSides();
+                                partialHeaderSent.countDown();
                             }
                         }
                     }
@@ -353,6 +361,9 @@ public class WifiDropAndDisconnectRecoveryTest {
                             return null;
                         });
                         AtomicBoolean serverIncomplete = new AtomicBoolean(false);
+                        // Hold Wi-Fi in readShort while USB drives the disk writer. Fast loopback
+                        // can otherwise deliver the Wi-Fi END frame before we inject the reset.
+                        proxy.splitFirstHeader = true;
                         Future<Boolean> transferFuture = exec.submit(() -> server.sendFilesToRemote(
                                 Collections.singletonList(new RemoteFile(bigFile)),
                                 new Directory(serverRoot.getAbsolutePath(), Directory.getCurrentFileSystem()),
@@ -360,6 +371,8 @@ public class WifiDropAndDisconnectRecoveryTest {
                                 new NoOpTransferCallback() {
                                     @Override public void onIncomplete() { serverIncomplete.set(true); }
                                 }));
+                        assertTrue("Wi-Fi must have a partial frame in flight",
+                                awaitLatch(proxy.partialHeaderSent, 5, TimeUnit.SECONDS));
                         assertTrue("Writer must enter disk I/O", writerEnteredDiskIo.await(5, TimeUnit.SECONDS));
                         assertTrue("Control must remain open before the data fault", client.ctChannel.isOpen());
                         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3500L);
