@@ -7,11 +7,13 @@
 
 ## 激活前准备：确认检查项名称已注册
 
-在合并 `chore/github-ci-governance` 分支对应的 PR 之前或刚发起该 PR 后，GitHub Actions 会首次执行 `CI` 与 `PR Governance` 工作流并将以下 **固定 Status Check 名称** 注册到仓库检查历史中（供后续 Ruleset 精准绑定）：
+项目要求以下三项检查通过 PR 验收。若仓库检查历史缺少这些名称，先由维护者发起指向 `main` 的 PR，待 `CI` 与 `PR Governance` 运行后，再按第一节将这些检查绑定到 Ruleset。CI 分支推送可以验证 `CI`，`PR Governance / Semantic Title` 需要 PR 事件。
 
 - `CI / Required Gate`（聚合门禁：统一仲裁变更感知、静态审计、分模块矩阵与 Windows 验证）
 - `CI / Lint & Security Audit`（Gradle Wrapper 防篡改、YAML 与 Actions 版本锁定、解耦边界与依赖漏洞审查）
 - `PR Governance / Semantic Title`（Conventional Commits PR 标题强制校验）
+
+2026-12-18 查询 GitHub API `repos/Skydomainedge/HFX-Revived/rules/branches/main` 时，生效规则强制 `CI / Required Gate` 和 `PR Governance / Semantic Title`，`strict_required_status_checks_policy` 为 `false`。合并前仍须在 PR Checks 中单独确认 `CI / Lint & Security Audit` 通过。第一节是绑定三项检查并要求分支同步的配置指引。
 
 > [!IMPORTANT]
 > 请勿将动态路径过滤的矩阵子 Job（如 `CI / Module (android)` 或 `CI / Windows Engine & Launcher Verify`）直接加入 Required Status Checks，否则纯文档 PR 会因合法跳过而永久处于 Pending 状态。统一绑定上述 3 个常驻固定 Check 即可覆盖全仓门禁。
@@ -147,7 +149,9 @@
 2. 在 **Workflow permissions** 区域：
    - 选择 **Read repository contents and packages permissions**（最小权限默认只读）；
    - **取消勾选** `Allow GitHub Actions to create and approve pull requests`（除非后续明确引入自动发 PR 机器人）。
-   - 说明：仓库内的 `release.yml` 已在 `build-and-publish` Job 精确声明 `permissions: contents: write`，`pr-governance.yml` 已在 `auto-label` Job 精确声明 `permissions: pull-requests: write`，最小权限默认设置下可正常运作。
+   - `ci.yml`、共享验证和打包工作流均使用 `contents: read`。`pr-governance.yml` 仅在同仓库 PR 的 `auto-label` 作业增加 `pull-requests: write`。
+   - `release.yml` 的 `build-and-publish` 作业声明 `contents: write`、`id-token: write` 和 `attestations: write`。正式发布步骤使用这些权限生成构建来源证明并创建 Release。使用 `dry_run: true` 时跳过证明和创建 Release，作业声明的权限仍相同。
+   - `attestation-only.yml` 的验证和打包只读，仅证明作业增加 `id-token: write` 和 `attestations: write`。该分支流程以 Debug APK 运行，无 `contents: write`，也不接收正式签名 Secrets。
 3. 在 **Fork pull request workflows from outside collaborators** 区域：
    - 保持 **Require approval for first-time contributors**（防止陌生 Fork PR 未经审查消耗 Runner 资源）。
 
@@ -223,17 +227,22 @@ foreach ($l in $labels) {
 
 ---
 
-## 六、上线后首轮验收清单
+## 六、上线验收清单
 
-1. 将分支 `chore/github-ci-governance` 推送至 `origin`，创建 PR（标题示例：`ci(governance): establish GitHub CI/CD audit, decoupling & controlled release pipeline`）。
-2. 观察 PR Checks 面板确认以下状态均绿灯：
-   - `CI / Detect Module Changes`
-   - `CI / Lint & Security Audit`
-   - `CI / Module (core)` / `(pc-engine)` / `(pc-shell)` / `(android)`
-   - `CI / Windows Engine & Launcher Verify`
-   - `CI / Required Gate`
-   - `PR Governance / Semantic Title`
-   - `PR Governance / Auto Label`（确认自动打上 `ci/cd`、`documentation` 等标签）
-   - `PR Governance / Module Boundary Summary`
-3. 合并 PR 至 `main` 后，按本文第一、二、三节在 GitHub 远端启用 Branch Ruleset、Tag Ruleset 与 Actions 最小权限。
-4. 在 **Actions → Release → Run workflow** 中保持 `Branch: main`、`version_tag: v0.0.0-dryrun`、`dry_run: true` 执行一次云端洁净室演练，下载 `release-bundle-v0.0.0-dryrun` 核验 APK、PC ZIP 与 `SHA256SUMS.txt` 完整无误。
+1. 维护者用 Conventional Commits 标题发起指向 `main` 的 PR。首次配置且检查名称尚无历史时，等此 PR 注册检查名称后再绑定。
+2. 按前三节配置或核对 GitHub Rulesets 和 Actions 权限。启用 Rulesets 并配置仅限本仓库的 PAT 后，经授权的自动化可用 `hfx_ci_triage.py push-ci --execute` 向 `origin` 推送 `ci/*` 云端验证分支。
+3. 维护者确认 PR 的三个项目验收项全部通过，单独核对 `CI / Lint & Security Audit`，并完成必要审阅后手动合并。按变更核对 Linux 模块和 Windows 作业，纯文档变更允许按规则跳过。同仓库 PR 可核对自动标签与模块边界摘要。
+4. 合并后跟踪默认分支首次每周 Scorecard 运行。在 **Actions → Release → Run workflow** 中选择 `Branch: main`、`version_tag: v0.0.0-dryrun`、`dry_run: true`，下载 `release-bundle-v0.0.0-dryrun` 并核验 APK、Windows x64 ZIP 与 `SHA256SUMS.txt`。演练仅上传 Actions 产物，跳过来源证明和 Release 创建。
+5. 正式版本由维护者在受保护的 `main` 上推送 SemVer 标签。发布工作流执行 Linux / Windows 全量验证和只读打包，发布作业核对最终 APK、Windows x64 ZIP 与 `SHA256SUMS.txt`，再为这三项资产生成构建来源证明并创建 Draft Release。维护者复核后手动公开。
+
+## G08 / G09 云端分支验收快照
+
+2026-12-18 的验收记录对应 `ci/v4.5-0-ci-v2-g08-g09` 推送提交 `b837a115d9220aa987e6fa9b01e7ed33e8093e6d`，累计范围包含 M-0a 至 M-0c 和前序 CI 治理。截至该快照，仍待维护者发起 PR、确认三个项目验收项并完成审阅。正式签名和发布按上一节执行。
+
+| 分支运行 | 验收结果 |
+| --- | --- |
+| [CI](https://github.com/Skydomainedge/HFX-Revived/actions/runs/50312436406) | 静态审计、Linux 模块、Windows 验证和 Required Gate 在同一提交的第 2 次运行通过。首次运行未能解析 Shadow 插件 9.6.1。 |
+| [Attestation-only G09 Verification](https://github.com/Skydomainedge/HFX-Revived/actions/runs/50312436264) | 第 2 次运行通过。首次运行的 Linux 配对测试读到空接口列表，仍需跟踪其波动。[证明作业](https://github.com/Skydomainedge/HFX-Revived/actions/runs/50312436264/job/155200511771)按仓库、分支 ref、提交 SHA 和签名工作流逐项验证 APK、ZIP 和清单。 |
+| [Scorecard CI](https://github.com/Skydomainedge/HFX-Revived/actions/runs/50312436307) | 首次运行生成 [SARIF](https://github.com/Skydomainedge/HFX-Revived/actions/runs/50312436307/artifacts/17234615192)（2026-12-25 14:11 UTC 到期），覆盖本地 7 项及在线仓库 2 项。记录的发现为 Gradle Wrapper JAR、未检测到安全策略文件、最近 30 个变更中未检测到获批审阅。维护者审阅 PR 时需评估这些发现。 |
+
+`attestation-only.yml` 与 `scorecard-ci.yml` 均由指定分支的路径匹配推送触发。G09 复用全量验证和打包，仅生成 `v0.0.0-ci.<run number>` 预览资产及证明。`scorecard-ci.yml` 固定 Scorecard CLI 版本并校验下载的 SHA-256，从触发提交读取策略文件并按其中九项检查分析该 SHA。`scorecard.yml` 保留默认分支每周只读扫描及手动触发。两条 Scorecard 工作流均将 SARIF 保存为 Actions 产物 7 天，运行通过表示报告已生成。

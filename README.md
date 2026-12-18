@@ -55,7 +55,7 @@
 <a id="tech-chain-iteration"></a>
 ## 开发技术链迭代（`v4.0` → `v4.5-0`）
 
-当前 `v4.5-0` 底座已在本地完成 **M-0a / M-0b / M-0c** 三阶段闭环（基线提交 `56dfdb6`，**12/12 本地全绿门禁、`125/125` JUnit PASS、16 KB AVD 实机级 `dlopen` PASS**，待通过 PR 合入 `main` 并触发云端 CI 转正）：
+`v4.5-0` 底座的 **M-0a / M-0b / M-0c** 本地验收记录对应提交 `56dfdb6`（**12/12 门禁、`125/125` JUnit、16 KB AVD `dlopen` 均通过**）。后续 G08 / G09 的云端分支验收见[远端治理指南](./docs/GITHUB_GOVERNANCE_SETUP.md#g08--g09-云端分支验收快照)。
 
 | 维度 | `v4.0.0-alpha.4`（`8df56cb`） | `v4.5-0` 现代底座（`56dfdb6`，本地已验收） | 关键工程价值 |
 |---|---|---|---|
@@ -191,7 +191,12 @@ dotnet build HybridFileXferLauncher\HybridFileXferLauncher.csproj -c Release
 python scripts\verify_apk_16kb.py HybridFileXfer-Android\app\build\outputs\apk\debug\android-debug.apk
 python scripts\verify_m0a_licenses.py
 pwsh -File scripts\verify_life01_windows.ps1
+
+# 4. Python 验证器与工作流契约测试
+python -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
+
+CI 按变更选择 Linux Gradle 模块与 Windows 验证，Release 复用同一工作流执行 Linux 和 Windows 全量验证。CI 静态审计与全量 Linux 验证均运行 Python 验证器测试。失败时可从该次 Actions 运行下载 JUnit 报告及诊断产物。分支验证、发布演练和正式发布的步骤见 [贡献指南](./CONTRIBUTING.md)。
 
 构建产物默认输出至：
 - `pc-engine/build/libs/hfx-engine-4.0.0-SNAPSHOT.jar`
@@ -206,7 +211,8 @@ pwsh -File scripts\verify_life01_windows.ps1
 
 ### 已完成里程碑
 - [x] **M1–M4（`v4.0.0-alpha.1`–`alpha.4`）**：Monorepo 统一、HFX v400 多流与 HMAC 协议、LRU 句柄池、PC `AdbManager` 与同网段源 IP 绑定、双端无头 IPC 剥离、480×480 PNG QR、Win11 Toast 与离线扫码框；
-- [x] **`v4.5-0` 现代工具链与防僵尸底座（`M-0a` @ `83ca8d4` → `M-0b` @ `9a81e40` → `M-0c` @ `56dfdb6`，本地 12/12 Gate 验收通过，待 PR 合入 `main`）**：Gradle `9.9.4` / AGP `9.5.3` / Shadow `9.6.1` / 16 KB ELF / MIT `Shizuku-API 13.1.6` + `libsu 6.0.0` / 单 SLF4J `2.0.7` / `v2` IPC 44 份黄金夹具 / L1-L2-L3 解耦 / 方案 B 纯 Java mDNS / `BoundedShutdownCoordinator` ≤3.5s / Win32 `CREATE_SUSPENDED` 原子 Job Object 与 Windows `LIFE-01` 门禁。
+- [x] **`v4.5-0` 现代工具链与防僵尸底座（`M-0a` @ `83ca8d4` → `M-0b` @ `9a81e40` → `M-0c` @ `56dfdb6`，本地 12/12 门禁通过）**：Gradle `9.9.4` / AGP `9.5.3` / Shadow `9.6.1` / 16 KB ELF / MIT `Shizuku-API 13.1.6` + `libsu 6.0.0` / 单 SLF4J `2.0.7` / `v2` IPC 44 份黄金夹具 / L1-L2-L3 解耦 / 方案 B 纯 Java mDNS / `BoundedShutdownCoordinator` ≤3.5s / Win32 `CREATE_SUSPENDED` 原子 Job Object 与 Windows `LIFE-01` 门禁。
+- [x] **G08 / G09 云端分支验收（`b837a11`）**。CI 共享 Linux / Windows 验证，分支产物完成构建来源证明和验签，Scorecard 生成 SARIF 报告。验收运行、重跑情况及审阅事项见[远端治理指南](./docs/GITHUB_GOVERNANCE_SETUP.md#g08--g09-云端分支验收快照)。
 
 ### 下一阶段多期 RFC 演进规划（拒绝机械按行数硬切，坚持稳态优先 + 热路径保护）
 
@@ -250,13 +256,13 @@ pwsh -File scripts\verify_life01_windows.ps1
 | **第一代 · 单窗口 Vibe Coding** | `v4.0`（M1–M4） | **Google Antigravity + Gemini 4 Neon (XHigh)** 单主代理包办需求、架构、编码、单测与排障；速度快，但在超长重构中易出现上下文污染与验证边界漂移 |
 | **第二代 · Harness Engineering v4.2（Safe-Mode 双引擎安全协作链）** | `v4.5-0` 及后续全系 | **角色机械隔离 + 0-Token 确定性护栏 + 独立只读审计**：<br>1. **Native Gemini 4 Neon（Coordinator / Docs 专属）**：仅负责人类对齐、RFC/Taskpack 拆解、紧凑 `spec.md` + `acceptance.json` 与人读文档；由 PreToolUse 钩子机械禁止直写业务/测试代码与直跑构建；<br>2. **独立 Codex CLI Workers（`gpt-6.1-sol`，按次关闭闲置 MCP、严控 `--owned-paths`）**：`probe`（只读核查真实 `file:line`）→ `implementer`（在限定路径内完成编码+正负向单测+验证闭环）→ **`auditor`（全新线程 + OS `read-only` 沙箱独立审阅 `git diff -w`、边界对称性与 6 条全局红线）**；<br>3. **0-Token 确定性脚手架与熔断机**：以 Python 工具链承担预检（Preflight）、有界符号读取、12 项聚合验证（`hfx_verify`）、日志裁剪、36 指标防漂移台账及只读锁；内置 `exit 6`（前提反驳，零改业务文件即退回）与 `exit 7`（连续 2 轮审计驳回自动暂停交人工重审 Spec） |
 
-> **协作原则**：所有版本进度与数据严格区分“已本地/CI 实证”与“设计规划中”，严禁将静态代码推理或未执行的压测包装为实测结论；涉及远端 `git push`、正式发版标签与 GitHub Release 发布的操作永久保留给人类维护者经 PR 与云端干净环境 CI 完成。
+> **协作原则**。所有版本进度与数据严格区分“已本地/CI 实证”与“设计规划中”，严禁将静态代码推理或未执行的压测包装为实测结论。启用 GitHub Rulesets 并配置仅限本仓库的 PAT 后，经授权的自动化仅可通过 `hfx_ci_triage.py push-ci --execute` 推送 `ci/*` 云端验证分支。人类维护者通过 PR 审阅并合入 `main`，推送正式版本标签，在云端验证完成后复核并公开 GitHub Draft Release。严禁直推 `main` 或推送到 `upstream`。
 
 ---
 
 ## 参与贡献
 
-欢迎通过 Issue 反馈问题与跨端性能实测数据，更欢迎有经验的开发者直接提交 Pull Request 协助审阅与优化代码。所有 PR 均须基于独立特性/修复分支提交至 `main`，并确保全量 Gradle 单测、字节码分层守卫、格式化治理与 `.NET 8` 构建门禁全部通过（详见 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [AGENTS.md](./AGENTS.md)）。
+欢迎通过 Issue 反馈问题与跨端性能实测数据，也欢迎提交 Pull Request 协助审阅与优化代码。请从独立分支发起指向 `main` 的 PR，按变更运行相应的本地和 CI 校验。合并前由维护者确认三个项目验收项，并在 PR Checks 中单独核对 `CI / Lint & Security Audit`。详见[贡献指南](./CONTRIBUTING.md)和[远端治理指南](./docs/GITHUB_GOVERNANCE_SETUP.md)。
 
 ---
 

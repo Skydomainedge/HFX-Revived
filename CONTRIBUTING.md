@@ -12,6 +12,7 @@
   - `fix/<scope>-<topic>`：缺陷修复
   - `refactor/<scope>-<topic>`：模块解耦与架构重构
   - `chore/<topic>` / `ci/<topic>` / `docs/<topic>`：工程治理、CI/CD 与文档
+- **自动化云端验证**。启用 GitHub Rulesets 并配置仅限本仓库的 PAT 后，经授权的自动化仅可通过工作区的 `hfx_ci_triage.py push-ci --execute` 推送到 `origin` 的 `ci/*` 分支。提交 PR、审阅并合入 `main`，以及正式标签与发布，均由维护者按治理流程处理。
 - **严禁绕过检查与破坏历史**：
   - 严禁使用 `git push --no-verify` 绕过校验钩子；
   - 严禁对 `main` 或已发布的 `v*.*.*` 标签执行 `git push --force` / `--force-with-lease` 或删除操作；
@@ -53,7 +54,12 @@ pwsh -File .github\scripts\check-format.ps1
 dotnet build HybridFileXferLauncher\HybridFileXferLauncher.csproj -c Release -warnaserror
 .\HybridFileXferLauncher\bin\Release\net8.0-windows10.0.19041.0\HybridFileXferLauncher.exe --verify-toast-xml
 .\HybridFileXferLauncher\bin\Release\net8.0-windows10.0.19041.0\HybridFileXferLauncher.exe --verify-job-object
+
+# 4. Python 验证器与工作流契约测试
+python -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
+
+CI 的静态审计运行上述 Python 测试，按变更启用 Linux 模块验证和 Windows 验证。Release 的全量 Linux / Windows 验证复用同一工作流。排查失败时可下载当次运行的 JUnit 报告和诊断产物，并记录首次失败及同一提交的重跑结果。
 
 ---
 
@@ -62,16 +68,18 @@ dotnet build HybridFileXferLauncher\HybridFileXferLauncher.csproj -c Release -wa
 本项目彻底收回本地手动发版权限，**严禁在本地执行 `gh release create` 或手动上传未经云端 CI 校验的 APK / JAR / EXE / ZIP 产物**。
 
 唯一合法的版本发布闭环如下：
-1. **合入受检 PR**：所有拟发版变更通过 PR 合并至 `main`，且 `CI / Required Gate`、`CI / Lint & Security Audit`、`PR Governance / Semantic Title` 全部绿灯。
-2. **演练验证（推荐）**：在 GitHub Actions 页面手动触发 `Release` 工作流（`workflow_dispatch`），保持 `dry_run = true` 执行云端洁净室验证、产物打包与 `SHA256SUMS.txt` 核验。
-3. **在主分支打语义化标签并推送**：
+1. **合入受检 PR**。所有拟发版变更通过 PR 合并至 `main`。维护者按项目要求确认 `CI / Required Gate`、`CI / Lint & Security Audit` 和 `PR Governance / Semantic Title` 全部通过，并在 PR Checks 中单独核对 `CI / Lint & Security Audit`。远端强制项的查询端点和日期快照见[治理指南](./docs/GITHUB_GOVERNANCE_SETUP.md#激活前准备确认检查项名称已注册)。
+2. **演练验证（推荐）**。在 GitHub Actions 页面选择 `main` 手动触发 `Release` 工作流，使用 `version_tag: v0.0.0-dryrun`、`dry_run: true`。演练执行云端全量验证、打包、`SHA256SUMS.txt` 核验，上传 Actions 预览包，并跳过构建来源证明和 GitHub Release 创建。
+3. **由维护者在主分支打语义化标签并推送**。
    ```powershell
    git checkout main
    git pull --ff-only origin main
    git tag -a v4.0.0-alpha.5 -m "Release v4.0.0-alpha.5"
    git push origin v4.0.0-alpha.5
    ```
-4. **移交 `github-actions[bot]` 云端构建**：`.github/workflows/release.yml` 自动完成 Linux + Windows 洁净室全量编译、单测、Launcher 双自检、APK 签名政策校验、PC 包组装、`SHA256SUMS.txt` 生成与反验，并基于 `.github/RELEASE_TEMPLATES/{RELEASE,PRERELEASE}_TEMPLATE.md`（及可选的 `docs/releases/<tag>.md` 精选摘要）自动渲染统一极客版式的 **Draft（草稿）Release**。
+4. **移交 `github-actions[bot]` 云端构建**。`release.yml` 复用 Linux / Windows 全量验证和只读打包。打包按签名策略生成 APK，组装 Windows x64 ZIP，并生成和核验 `SHA256SUMS.txt`。发布作业再次比对清单，为三项资产生成构建来源证明，按 `.github/RELEASE_TEMPLATES/{RELEASE,PRERELEASE}_TEMPLATE.md`（及可选的 `docs/releases/<tag>.md`）渲染发布说明，再创建 **Draft（草稿）Release**。
 5. **人工复核并公开**：维护者按 [docs/releases/README.md](./docs/releases/README.md) 的 5 项复核清单在 GitHub Releases 页面核对 Draft Release 的摘要、Changelog、产物清单与 `SHA256SUMS.txt` 无误后，点击 **Publish release** 一键公开。
 
-> 远端分支保护、Tag 保护及签名 Secrets 的激活配置详见 [docs/GITHUB_GOVERNANCE_SETUP.md](./docs/GITHUB_GOVERNANCE_SETUP.md)。
+G09 的 `attestation-only.yml` 为指定 CI 分支的预览 APK、Windows x64 ZIP 和校验清单生成并验证构建来源证明。该流程使用 Debug APK，默认只读，仅证明作业可以请求 OIDC 令牌并写入证明。正式签名、标签和发布按上述流程执行。
+
+远端分支保护、分支验证证据、Scorecard、标签保护及签名 Secrets 配置详见 [远端治理指南](./docs/GITHUB_GOVERNANCE_SETUP.md)。
