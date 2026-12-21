@@ -90,11 +90,13 @@ public abstract class AbstractHFXServer extends HFXService {
     }
 
     public int getBoundPort() {
-        if (serverSocketChannel == null || !serverSocketChannel.isOpen()) {
+        ServerSocketChannel listener = serverSocketChannel;
+        if (listener == null || !listener.isOpen()) {
             return -1;
         }
         try {
-            return ((InetSocketAddress) serverSocketChannel.getLocalAddress()).getPort();
+            InetSocketAddress address = (InetSocketAddress) listener.getLocalAddress();
+            return address != null ? address.getPort() : -1;
         } catch (IOException e) {
             return -1;
         }
@@ -128,6 +130,11 @@ public abstract class AbstractHFXServer extends HFXService {
             }
         }
         return base;
+    }
+
+    /** Wraps the owned control socket; overrides must preserve its I/O and close ownership. */
+    protected DataByteChannel createHandshakeChannel(SocketChannel socket) {
+        return new DataByteChannel(socket);
     }
 
     public void startServer(int port,
@@ -200,7 +207,7 @@ public abstract class AbstractHFXServer extends HFXService {
             try {
                 ownPendingSocket(ssc, controlSocket);
                 SocketTuner.tune(controlSocket);
-                ctrl = new DataByteChannel(controlSocket);
+                ctrl = createHandshakeChannel(controlSocket);
                 byte[] magic = new byte[4];
                 ctrl.readFully(magic);
                 if (!Arrays.equals(ProtocolConstants.MAGIC_CONTROL_BYTES, magic)) {
