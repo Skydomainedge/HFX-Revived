@@ -9,7 +9,9 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.RemoteException;
 import android.text.TextUtils;
 import android.view.KeyEvent;
@@ -81,12 +83,9 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
     private TransferDialog activeTransferDialog;
     private boolean activeTransferIsUpload = true;
 
-    private final IHfxEngineCallback engineCallback = new IHfxEngineCallback.Stub() {
-        @Override
-        public void onEvent(final String eventName, final String payloadJson) {
-            runOnUiThread(() -> handleEngineEvent(eventName, payloadJson));
-        }
-    };
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ActivityTaskOwner tasks = new ActivityTaskOwner("hfx-transfer-ui", mainHandler::post);
+    private IHfxEngineCallback engineCallback;
 
     @SuppressLint("ClickableViewAccessibility")
     @Override
@@ -132,50 +131,51 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
 
     @Override
     public void onServiceConnected(ComponentName name, IBinder service) {
+        if (tasks.isClosed() || isFinishing() || isDestroyed()) return;
+        tasks.invalidateBinding();
+        final long binding = tasks.epoch();
+        engineCallback = new EngineUiCallback(tasks, binding, this::handleEngineEvent);
         engine = IHfxEngine.Stub.asInterface(service);
         try {
             engine.registerCallback(engineCallback);
-        } catch (RemoteException ignored) {
+        } catch (RemoteException failure) {
+            UiTaskDiagnostics.failure("binding-register", failure);
         }
         initializeFromSnapshot();
     }
 
     @Override
     public void onServiceDisconnected(ComponentName name) {
+        tasks.invalidateBinding();
+        disposePanels();
         engine = null;
+        engineCallback = null;
     }
+
+    @Override public void onBindingDied(ComponentName name) { onServiceDisconnected(name); }
+    @Override public void onNullBinding(ComponentName name) { onServiceDisconnected(name); }
 
     private void initializeFromSnapshot() {
         final IHfxEngine eng = this.engine;
         if (eng == null) {
             return;
         }
-        new Thread(() -> {
-            try {
-                IpcDtos.EngineSnapshot snap = EngineIpcHelper.unwrap(
-                        eng.getSnapshotJson(), IpcDtos.EngineSnapshot.class);
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        return;
-                    }
-                    if (snap == null || (snap.state != SessionState.CONNECTED && snap.state != SessionState.TRANSFERRING)) {
-                        Toast.makeText(context, R.string.fu_wu_wei_yun_xing, Toast.LENGTH_SHORT).show();
-                        finish();
-                        return;
-                    }
-                    connectedRailNames = extractRailNames(snap.rails);
-                    setupPanels(eng, snap);
-                    if (snap.state == SessionState.TRANSFERRING) {
-                        ensureTransferDialogVisible(activeTransferIsUpload);
-                    }
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    Toast.makeText(context, R.string.fu_wu_wei_yun_xing, Toast.LENGTH_SHORT).show();
-                    finish();
-                });
+        tasks.submit(tasks.epoch(), () -> EngineIpcHelper.unwrap(
+                eng.getSnapshotJson(), IpcDtos.EngineSnapshot.class), snap -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (snap == null || (snap.state != SessionState.CONNECTED && snap.state != SessionState.TRANSFERRING)) {
+                Toast.makeText(context, R.string.fu_wu_wei_yun_xing, Toast.LENGTH_SHORT).show();
+                finish();
+                return;
             }
-        }).start();
+            connectedRailNames = extractRailNames(snap.rails);
+            setupPanels(eng, snap);
+            if (snap.state == SessionState.TRANSFERRING) ensureTransferDialogVisible(activeTransferIsUpload);
+        }, e -> {
+            UiTaskDiagnostics.failure("transfer-snapshot", e);
+            Toast.makeText(context, R.string.fu_wu_wei_yun_xing, Toast.LENGTH_SHORT).show();
+            finish();
+        });
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -255,16 +255,14 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
             params.files.add(rf.getPath());
         }
 
-        new Thread(() -> {
-            try {
-                EngineIpcHelper.unwrap(eng.startTransfer(IpcJson.toJson(params)), IpcPayloads.OkResult.class);
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    dismissTransferDialogQuietly();
-                    Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();
-                });
-            }
-        }).start();
+        final String paramsJson = IpcJson.toJson(params);
+        tasks.submit(tasks.epoch(), () -> EngineIpcHelper.unwrap(
+                eng.startTransfer(paramsJson), IpcPayloads.OkResult.class), ignored -> { }, e -> {
+            UiTaskDiagnostics.failure("transfer-start", e);
+            dismissTransferDialogQuietly();
+            Toast.makeText(context, UiTaskDiagnostics.displayMessage(e,
+                    getString(R.string.lian_jie_shi_bai)), Toast.LENGTH_LONG).show();
+        });
     }
 
     private void handleEngineEvent(String eventName, String payloadJson) {
@@ -530,21 +528,18 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
         final IpcV2Dtos.BookmarksPutParams params = new IpcV2Dtos.BookmarksPutParams();
         params.side = isRemote ? "remote" : "local";
         params.path = path;
-        new Thread(() -> {
-            try {
-                EngineIpcHelper.unwrap(
-                        eng.executeCommand(IpcMethods.FS_BOOKMARKS_PUT, IpcJson.toJson(params)),
-                        IpcV2Dtos.BookmarksMutationResult.class);
-                runOnUiThread(() -> {
-                    String message = isRemote
-                            ? getString(R.string.bookmark_added_remote)
-                            : getString(R.string.bookmark_added_local);
-                    Toast.makeText(TransferActivity.this, message, Toast.LENGTH_LONG).show();
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(TransferActivity.this, e.getMessage(), Toast.LENGTH_LONG).show());
-            }
-        }).start();
+        final String paramsJson = IpcJson.toJson(params);
+        tasks.submit(tasks.epoch(), () -> EngineIpcHelper.unwrap(
+                eng.executeCommand(IpcMethods.FS_BOOKMARKS_PUT, paramsJson),
+                IpcV2Dtos.BookmarksMutationResult.class), ignored -> {
+            String message = isRemote ? getString(R.string.bookmark_added_remote)
+                    : getString(R.string.bookmark_added_local);
+            Toast.makeText(TransferActivity.this, message, Toast.LENGTH_LONG).show();
+        }, e -> {
+            UiTaskDiagnostics.failure("bookmark-put", e);
+            Toast.makeText(TransferActivity.this, UiTaskDiagnostics.displayMessage(e,
+                    getString(R.string.chuang_jian_shi_bai)), Toast.LENGTH_LONG).show();
+        });
     }
 
     @Override
@@ -595,14 +590,19 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
 
     @Override
     protected void onDestroy() {
+        tasks.close();
+        mainHandler.removeCallbacksAndMessages(null);
+        disposePanels();
         dismissTransferDialogQuietly();
-        if (engine != null) {
+        if (engine != null && engineCallback != null) {
             try {
                 engine.unregisterCallback(engineCallback);
-            } catch (RemoteException ignored) {
+            } catch (RemoteException failure) {
+                UiTaskDiagnostics.failure("binding-unregister", failure);
             }
-            engine = null;
         }
+        engine = null;
+        engineCallback = null;
         if (engineBound) {
             try {
                 unbindService(this);
@@ -611,5 +611,18 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
             engineBound = false;
         }
         super.onDestroy();
+    }
+
+    private void disposePanels() {
+        if (leftRVAdapter != null) {
+            savedLeftDir = leftRVAdapter.getCurrentDir();
+            leftRVAdapter.dispose();
+        }
+        if (rightRVAdapter != null) {
+            savedRightDir = rightRVAdapter.getCurrentDir();
+            rightRVAdapter.dispose();
+        }
+        leftRVAdapter = null;
+        rightRVAdapter = null;
     }
 }

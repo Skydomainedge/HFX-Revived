@@ -42,7 +42,7 @@ public abstract class BackstageTask<T extends BackstageTask.BaseEventHandler> im
             TaskManger.postOnUiThread(uiHandler::onComplete);
             isComplete = true;
         } catch (Throwable e) {
-            e.printStackTrace();
+            top.weixiansen574.hybridfilexfer.UiTaskDiagnostics.failure("legacy-task", e);
             onError(e);
             TaskManger.postOnUiThread(() -> uiHandler.onError(e));
         }

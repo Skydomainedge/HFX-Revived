@@ -83,9 +83,13 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
     private TextView hintText;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ActivityTaskOwner tasks = new ActivityTaskOwner("hfx-qr-ui", mainHandler::post);
     private final AtomicBoolean handledScan = new AtomicBoolean(false);
     private final AtomicBoolean invertNextFrame = new AtomicBoolean(false);
     private ExecutorService analysisExecutor;
+    private ProcessCameraProvider cameraProvider;
+    private Preview cameraPreview;
+    private ImageAnalysis imageAnalysis;
     private QRCodeReader qrCodeReader;
     private Map<DecodeHintType, Object> decodeHints;
     private long lastInvalidToastMs = 0L;
@@ -95,22 +99,7 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
     private String pendingUriToSubmit;
     private List<IpcDtos.RailSelection> selectedRails;
 
-    private final IHfxEngineCallback engineCallback = new IHfxEngineCallback.Stub() {
-        @Override
-        public void onEvent(String eventName, String payloadJson) {
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (IpcEvents.PAIR_SUCCEEDED.equals(eventName)) {
-                    IpcPayloads.PairSucceededPayload ok = IpcJson.fromJson(
-                            payloadJson, IpcPayloads.PairSucceededPayload.class);
-                    if (ok != null && statusSubtitle != null) {
-                        statusSubtitle.setText(getString(R.string.qr_scan_pair_succeeded,
-                                ok.peerName != null ? ok.peerName : ok.peerId));
-                    }
-                }
-            });
-        }
-    };
+    private IHfxEngineCallback engineCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -148,7 +137,8 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
         decodeHints = new EnumMap<>(DecodeHintType.class);
         decodeHints.put(DecodeHintType.POSSIBLE_FORMATS, Collections.singletonList(BarcodeFormat.QR_CODE));
         decodeHints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
-        analysisExecutor = Executors.newSingleThreadExecutor();
+        analysisExecutor = Executors.newSingleThreadExecutor(action ->
+                new Thread(action, "hfx-qr-analysis"));
 
         bindEngineService();
 
@@ -170,10 +160,25 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
 
     @Override
     public void onServiceConnected(ComponentName name, IBinder service) {
+        if (tasks.isClosed() || isFinishing() || isDestroyed()) return;
+        tasks.invalidateBinding();
+        final long binding = tasks.epoch();
+        engineCallback = new EngineUiCallback(tasks, binding, (eventName, payloadJson) -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (IpcEvents.PAIR_SUCCEEDED.equals(eventName)) {
+                IpcPayloads.PairSucceededPayload ok = IpcJson.fromJson(
+                        payloadJson, IpcPayloads.PairSucceededPayload.class);
+                if (ok != null && statusSubtitle != null) {
+                    statusSubtitle.setText(getString(R.string.qr_scan_pair_succeeded,
+                            ok.peerName != null ? ok.peerName : ok.peerId));
+                }
+            }
+        });
         engine = IHfxEngine.Stub.asInterface(service);
         try {
             engine.registerCallback(engineCallback);
-        } catch (RemoteException ignored) {
+        } catch (RemoteException failure) {
+            UiTaskDiagnostics.failure("binding-register", failure);
         }
         String queued = this.pendingUriToSubmit;
         if (queued != null) {
@@ -184,8 +189,13 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
 
     @Override
     public void onServiceDisconnected(ComponentName name) {
+        tasks.invalidateBinding();
         engine = null;
+        engineCallback = null;
     }
+
+    @Override public void onBindingDied(ComponentName name) { onServiceDisconnected(name); }
+    @Override public void onNullBinding(ComponentName name) { onServiceDisconnected(name); }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
@@ -201,33 +211,36 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
     }
 
     private void startCamera() {
+        if (tasks.isClosed() || isFinishing() || isDestroyed()) return;
         ListenableFuture<ProcessCameraProvider> providerFuture = ProcessCameraProvider.getInstance(this);
-        providerFuture.addListener(() -> {
+        providerFuture.addListener(tasks.guard(() -> {
+            if (isFinishing() || isDestroyed()) return;
             try {
-                ProcessCameraProvider cameraProvider = providerFuture.get();
-                Preview preview = new Preview.Builder().build();
-                preview.setSurfaceProvider(previewView.getSurfaceProvider());
+                cameraProvider = providerFuture.get();
+                releaseCameraAnalysis();
+                cameraPreview = new Preview.Builder().build();
+                cameraPreview.setSurfaceProvider(previewView.getSurfaceProvider());
 
-                ImageAnalysis imageAnalysis = new ImageAnalysis.Builder()
+                imageAnalysis = new ImageAnalysis.Builder()
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build();
                 imageAnalysis.setAnalyzer(analysisExecutor, this::analyzeImageFrame);
 
-                cameraProvider.unbindAll();
                 cameraProvider.bindToLifecycle(
                         this,
                         CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
+                        cameraPreview,
                         imageAnalysis);
             } catch (Exception e) {
+                UiTaskDiagnostics.failure("qr-camera", e);
                 Toast.makeText(this, e.getMessage(), Toast.LENGTH_SHORT).show();
             }
-        }, ContextCompat.getMainExecutor(this));
+        }), mainHandler::post);
     }
 
     private void analyzeImageFrame(@NonNull ImageProxy image) {
         try {
-            if (handledScan.get()) {
+            if (tasks.isClosed() || Thread.currentThread().isInterrupted() || handledScan.get()) {
                 return;
             }
             if (image.getFormat() != ImageFormat.YUV_420_888 && image.getPlanes().length == 0) {
@@ -286,6 +299,7 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
     }
 
     private void onRawQrDecoded(final String rawText) {
+        if (tasks.isClosed() || Thread.currentThread().isInterrupted()) return;
         final PairUriCodec.PairPayload parsed;
         try {
             parsed = PairUriCodec.decode(rawText);
@@ -293,14 +307,14 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
             long now = System.currentTimeMillis();
             if (now - lastInvalidToastMs > 1800L) {
                 lastInvalidToastMs = now;
-                runOnUiThread(() -> {
+                tasks.post(() -> {
                     overlayView.flashWarningThenResume();
                     hintText.setText(R.string.qr_scan_invalid_code);
-                    mainHandler.postDelayed(() -> {
+                    mainHandler.postDelayed(tasks.guard(() -> {
                         if (!handledScan.get() && !isFinishing()) {
                             hintText.setText(R.string.qr_scan_hint);
                         }
-                    }, 1600L);
+                    }), 1600L);
                 });
             }
             return;
@@ -310,12 +324,11 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
             return;
         }
 
-        submitUriToEngineAsync(rawText);
-
         final String hostLabel = (parsed.hostName != null && !parsed.hostName.isEmpty())
                 ? parsed.hostName : parsed.pcId;
 
-        runOnUiThread(() -> {
+        tasks.post(() -> {
+            submitUriToEngineAsync(rawText);
             overlayView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             overlayView.setRecognizedSuccess();
             hintText.animate().alpha(0f).setDuration(180L).start();
@@ -334,25 +347,24 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
                     .setInterpolator(new DecelerateInterpolator())
                     .start();
 
-            mainHandler.postDelayed(this::finishWithTransition, REACTION_WINDOW_MS);
+            mainHandler.postDelayed(tasks.guard(this::finishWithTransition), REACTION_WINDOW_MS);
         });
     }
 
     private void submitUriToEngineAsync(final String rawUri) {
+        if (tasks.isClosed()) return;
         final IHfxEngine eng = this.engine;
         if (eng == null) {
             this.pendingUriToSubmit = rawUri;
             return;
         }
-        new Thread(() -> {
-            try {
-                IpcPayloads.PairSubmitUriParams params = new IpcPayloads.PairSubmitUriParams();
-                params.uri = rawUri;
-                params.selectedRails = this.selectedRails;
-                eng.executeCommand(IpcMethods.PAIR_SUBMIT_QR_URI, IpcJson.toJson(params));
-            } catch (Exception ignored) {
-            }
-        }, "hfx-qr-submit").start();
+        IpcPayloads.PairSubmitUriParams params = new IpcPayloads.PairSubmitUriParams();
+        params.uri = rawUri;
+        params.selectedRails = selectedRails;
+        final String paramsJson = IpcJson.toJson(params);
+        tasks.submit(tasks.epoch(),
+                () -> eng.executeCommand(IpcMethods.PAIR_SUBMIT_QR_URI, paramsJson),
+                ignored -> { }, e -> UiTaskDiagnostics.failure("qr-submit", e));
     }
 
     private void finishWithTransition() {
@@ -362,19 +374,35 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
         }
     }
 
+    private void releaseCameraAnalysis() {
+        if (imageAnalysis != null) imageAnalysis.clearAnalyzer();
+        if (cameraProvider != null) {
+            if (imageAnalysis != null) cameraProvider.unbind(imageAnalysis);
+            if (cameraPreview != null) cameraProvider.unbind(cameraPreview);
+        }
+        imageAnalysis = null;
+        cameraPreview = null;
+    }
+
     @Override
     protected void onDestroy() {
+        tasks.close();
         mainHandler.removeCallbacksAndMessages(null);
+        releaseCameraAnalysis();
+        pendingUriToSubmit = null;
         if (analysisExecutor != null) {
-            analysisExecutor.shutdownNow();
+            // clearAnalyzer stops new frames; drain already queued frames so their finally closes each image.
+            analysisExecutor.shutdown();
         }
-        if (engine != null) {
+        if (engine != null && engineCallback != null) {
             try {
                 engine.unregisterCallback(engineCallback);
-            } catch (RemoteException ignored) {
+            } catch (RemoteException failure) {
+                UiTaskDiagnostics.failure("binding-unregister", failure);
             }
-            engine = null;
         }
+        engine = null;
+        engineCallback = null;
         if (engineBound) {
             try {
                 unbindService(this);

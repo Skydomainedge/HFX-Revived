@@ -10,7 +10,9 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.RemoteException;
 import android.provider.Settings;
 import android.view.Menu;
@@ -64,12 +66,9 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
     private SessionState currentState = SessionState.IDLE;
     private IpcPayloads.RailConflictResolvedPayload lastConflict;
 
-    private final IHfxEngineCallback engineCallback = new IHfxEngineCallback.Stub() {
-        @Override
-        public void onEvent(final String eventName, final String payloadJson) {
-            runOnUiThread(() -> handleEngineEvent(eventName, payloadJson));
-        }
-    };
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ActivityTaskOwner tasks = new ActivityTaskOwner("hfx-main-ui", mainHandler::post);
+    private IHfxEngineCallback engineCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -126,50 +125,70 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
 
     @Override
     public void onServiceConnected(ComponentName name, IBinder service) {
+        if (tasks.isClosed() || isFinishing() || isDestroyed()) return;
+        tasks.invalidateBinding();
+        final long binding = tasks.epoch();
+        engineCallback = new EngineUiCallback(tasks, binding, this::handleEngineEvent);
         engine = IHfxEngine.Stub.asInterface(service);
         try {
             engine.registerCallback(engineCallback);
-        } catch (RemoteException ignored) {
+        } catch (RemoteException failure) {
+            UiTaskDiagnostics.failure("binding-register", failure);
         }
         syncFromEngineSnapshot();
     }
 
     @Override
     public void onServiceDisconnected(ComponentName name) {
+        tasks.invalidateBinding();
         engine = null;
+        engineCallback = null;
     }
+
+    @Override public void onBindingDied(ComponentName name) { onServiceDisconnected(name); }
+    @Override public void onNullBinding(ComponentName name) { onServiceDisconnected(name); }
 
     private void syncFromEngineSnapshot() {
         IHfxEngine eng = this.engine;
         if (eng == null) {
             return;
         }
-        new Thread(() -> {
-            try {
-                IpcDtos.EngineSnapshot snap = EngineIpcHelper.unwrap(
-                        eng.getSnapshotJson(), IpcDtos.EngineSnapshot.class);
-                if (snap == null) {
-                    return;
-                }
-                if (snap.state == SessionState.IDLE && (snap.nics == null || snap.nics.isEmpty())) {
-                    IpcPayloads.NicsRefreshResult refreshed = EngineIpcHelper.unwrap(
-                            eng.refreshNicsJson(), IpcPayloads.NicsRefreshResult.class);
-                    if (refreshed != null) {
-                        snap.nics = refreshed.nics;
-                        snap.udcSpeed = refreshed.udcSpeed;
-                        lastConflict = refreshed.conflictResolved;
-                    }
-                }
-                final IpcDtos.EngineSnapshot finalSnap = snap;
-                runOnUiThread(() -> {
-                    netCardsAdapter.updateFromNics(
-                            finalSnap.nics, finalSnap.udcSpeed, lastConflict, finalSnap.rails);
-                    applySessionStateUi(finalSnap.state);
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(context, e.getMessage(), Toast.LENGTH_SHORT).show());
+        tasks.submit(tasks.epoch(), () -> loadSnapshot(eng), result -> {
+            if (result.snapshot == null) return;
+            if (result.refresh != null) lastConflict = result.refresh.conflictResolved;
+            netCardsAdapter.updateFromNics(result.snapshot.nics, result.snapshot.udcSpeed,
+                    lastConflict, result.snapshot.rails);
+            applySessionStateUi(result.snapshot.state);
+        }, e -> {
+            UiTaskDiagnostics.failure("main-snapshot", e);
+            Toast.makeText(context, UiTaskDiagnostics.displayMessage(e,
+                    getString(R.string.shua_xin_shi_bai)), Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private static SnapshotResult loadSnapshot(IHfxEngine engine) throws Exception {
+        IpcDtos.EngineSnapshot snapshot = EngineIpcHelper.unwrap(
+                engine.getSnapshotJson(), IpcDtos.EngineSnapshot.class);
+        IpcPayloads.NicsRefreshResult refresh = null;
+        if (snapshot != null && snapshot.state == SessionState.IDLE
+                && (snapshot.nics == null || snapshot.nics.isEmpty())) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            refresh = EngineIpcHelper.unwrap(engine.refreshNicsJson(), IpcPayloads.NicsRefreshResult.class);
+            if (refresh != null) {
+                snapshot.nics = refresh.nics;
+                snapshot.udcSpeed = refresh.udcSpeed;
             }
-        }).start();
+        }
+        return new SnapshotResult(snapshot, refresh);
+    }
+
+    private static final class SnapshotResult {
+        final IpcDtos.EngineSnapshot snapshot;
+        final IpcPayloads.NicsRefreshResult refresh;
+        SnapshotResult(IpcDtos.EngineSnapshot snapshot, IpcPayloads.NicsRefreshResult refresh) {
+            this.snapshot = snapshot;
+            this.refresh = refresh;
+        }
     }
 
     private void handleEngineEvent(String eventName, String payloadJson) {
@@ -268,19 +287,17 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         if (eng == null) {
             return;
         }
-        new Thread(() -> {
-            try {
-                IpcPayloads.NicsRefreshResult res = EngineIpcHelper.unwrap(
-                        eng.refreshNicsJson(), IpcPayloads.NicsRefreshResult.class);
-                if (res != null) {
-                    lastConflict = res.conflictResolved;
-                    runOnUiThread(() -> netCardsAdapter.updateFromNics(
-                            res.nics, res.udcSpeed, res.conflictResolved, null));
-                }
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(context, e.getMessage(), Toast.LENGTH_SHORT).show());
+        tasks.submit(tasks.epoch(), () -> EngineIpcHelper.unwrap(
+                eng.refreshNicsJson(), IpcPayloads.NicsRefreshResult.class), res -> {
+            if (res != null) {
+                lastConflict = res.conflictResolved;
+                netCardsAdapter.updateFromNics(res.nics, res.udcSpeed, res.conflictResolved, null);
             }
-        }).start();
+        }, e -> {
+            UiTaskDiagnostics.failure("main-refresh", e);
+            Toast.makeText(context, UiTaskDiagnostics.displayMessage(e,
+                    getString(R.string.shua_xin_shi_bai)), Toast.LENGTH_SHORT).show();
+        });
     }
 
     public void startServer() {
@@ -310,19 +327,20 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         startServerBtn.setText(R.string.ting_zhi_fu_wu);
 
         final IHfxEngine eng = this.engine;
-        new Thread(() -> {
-            try {
-                EngineIpcHelper.unwrap(eng.startServer(IpcJson.toJson(params)), IpcPayloads.OkResult.class);
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    handleStartServerError(e, ioMode);
-                    applySessionStateUi(SessionState.IDLE);
-                });
-            }
-        }).start();
+        final String paramsJson = IpcJson.toJson(params);
+        tasks.submit(tasks.epoch(), () -> EngineIpcHelper.unwrap(
+                eng.startServer(paramsJson), IpcPayloads.OkResult.class), ignored -> { }, e -> {
+            UiTaskDiagnostics.failure("main-start", e);
+            handleStartServerError(e, ioMode);
+            applySessionStateUi(SessionState.IDLE);
+        });
     }
 
     private void handleStartServerError(Exception e, int ioMode) {
+        if (e instanceof java.util.concurrent.RejectedExecutionException) {
+            Toast.makeText(context, R.string.lian_jie_shi_bai, Toast.LENGTH_SHORT).show();
+            return;
+        }
         String reasonCode = (e instanceof EngineIpcHelper.EngineRpcException)
                 ? ((EngineIpcHelper.EngineRpcException) e).reasonCode : null;
         if ("NO_RAILS_SELECTED".equals(reasonCode)) {
@@ -353,13 +371,18 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
             return;
         }
         startServerBtn.setEnabled(false);
-        new Thread(() -> {
+        tasks.submit(tasks.epoch(), () -> {
             try {
                 eng.stopServer();
-            } catch (Exception ignored) {
+            } catch (Exception failure) {
+                UiTaskDiagnostics.failure("main-stop", failure);
             }
-            runOnUiThread(() -> applySessionStateUi(SessionState.IDLE));
-        }).start();
+            return null;
+        }, ignored -> applySessionStateUi(SessionState.IDLE),
+                rejected -> {
+                    UiTaskDiagnostics.failure("main-stop", rejected);
+                    applySessionStateUi(currentState);
+                });
     }
 
     private boolean checkPermissionOrRequest() {
@@ -486,14 +509,18 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
 
     @Override
     protected void onDestroy() {
+        tasks.close();
+        mainHandler.removeCallbacksAndMessages(null);
         // Only unbind UI observer; background HfxEngineService keeps connection & transfer alive!
-        if (engine != null) {
+        if (engine != null && engineCallback != null) {
             try {
                 engine.unregisterCallback(engineCallback);
-            } catch (RemoteException ignored) {
+            } catch (RemoteException failure) {
+                UiTaskDiagnostics.failure("binding-unregister", failure);
             }
-            engine = null;
         }
+        engine = null;
+        engineCallback = null;
         if (engineBound) {
             try {
                 unbindService(this);

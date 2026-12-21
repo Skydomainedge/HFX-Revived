@@ -58,23 +58,15 @@ public class LocalFileSelectAdapter extends FileSelectAdapter {
 
     @Override
     public void mkdir(String parent, String child) {
-        new Thread(() -> {
-            try {
-                IpcPayloads.OkResult res = EngineIpcHelper.unwrap(
-                        engine.mkdir("local", parent, child), IpcPayloads.OkResult.class);
-                boolean ok = res != null && res.ok;
-                context.runOnUiThread(() -> {
-                    if (ok) {
-                        Toast.makeText(context, R.string.chuang_jian_cheng_gong, Toast.LENGTH_SHORT).show();
-                        refresh();
-                    } else {
-                        Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show();
-                    }
-                });
-            } catch (Exception e) {
-                context.runOnUiThread(() ->
-                        Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show());
+        mkdirOwned(parent, child, ok -> {
+            if (ok) {
+                Toast.makeText(context, R.string.chuang_jian_cheng_gong, Toast.LENGTH_SHORT).show();
+                refresh();
+            } else {
+                Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show();
             }
-        }).start();
+        }, failure -> Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show());
     }
+
+    @Override protected String side() { return "local"; }
 }

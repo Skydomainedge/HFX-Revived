@@ -29,6 +29,10 @@ import java.util.LinkedList;
 import java.util.List;
 
 import top.weixiansen574.hybridfilexfer.R;
+import top.weixiansen574.hybridfilexfer.ActivityTaskOwner;
+import top.weixiansen574.hybridfilexfer.EngineIpcHelper;
+import top.weixiansen574.hybridfilexfer.UiTaskDiagnostics;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcPayloads;
 import top.weixiansen574.hybridfilexfer.aidl.IHfxEngine;
 import top.weixiansen574.hybridfilexfer.core.Utils;
 import top.weixiansen574.hybridfilexfer.core.bean.Directory;
@@ -52,6 +56,9 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
     private LinkedList<DirPosition> positions = new LinkedList<>();
     private final int fileSystem;
     private boolean isLoading = false;
+    private final android.os.Handler taskHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final ActivityTaskOwner tasks = new ActivityTaskOwner("hfx-files-ui", taskHandler::post);
+    private ProgressDialog deletionProgress;
 
     public FileSelectAdapter(Activity context, View loadingView, RecyclerView recyclerView, LinearLayoutManager
             linearLayoutManager, Toolbar fileSelectToolbar, View.OnTouchListener onTouchListener,
@@ -103,6 +110,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
                                 cancelSelect();
 
                                 ProgressDialog progressDialog = new ProgressDialog(context);
+                                deletionProgress = progressDialog;
                                 progressDialog.setCancelable(false);
                                 progressDialog.setProgress(0);
                                 progressDialog.setTitle(context.getString(R.string.shan_chu_zhong__));
@@ -114,12 +122,14 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
                                 new DeleteFilesTask(new DeleteFilesTask.EventHandler() {
                                     @Override
                                     public void onDeleting(int index, String file) {
+                                        if (tasks.isClosed()) return;
                                         progressDialog.setProgress(index);
                                         progressDialog.setMessage(file);
                                     }
 
                                     @Override
                                     public void onFailed(int index, String file) {
+                                        if (tasks.isClosed()) return;
                                         progressDialog.dismiss();
                                         new AlertDialog.Builder(context)
                                                 .setTitle(R.string.shan_chu_wen_jian_shi_bai)
@@ -130,12 +140,14 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
 
                                     @Override
                                     public void onSuccess() {
+                                        if (tasks.isClosed()) return;
                                         progressDialog.dismiss();
                                         Toast.makeText(context, R.string.file_delete_success, Toast.LENGTH_SHORT).show();
                                     }
 
                                     @Override
                                     public void onComplete() {
+                                        if (tasks.isClosed()) return;
                                         refresh();
                                     }
                                 }, this, filesToDelete).execute();
@@ -339,7 +351,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
     }
 
     public void refresh() {
-        if (isLoading) {
+        if (tasks.isClosed() || isLoading) {
             return;
         }
         loading();
@@ -413,7 +425,45 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
     public abstract void mkdir(String parent, String child);
 
     private void listFilesASync(String path, ListFilesTask.CallBack callBack) {
-        new ListFilesTask(callBack, path, this).execute();
+        final IHfxEngine service = engine;
+        final String side = side();
+        tasks.submit(tasks.epoch(), () -> {
+            List<RemoteFile> result = EngineIpcHelper.toRemoteFiles(EngineIpcHelper.unwrap(
+                    service.listFilesJson(side, path), IpcPayloads.FsListResult.class));
+            if (result != null) {
+                Utils.sortFiles(result);
+                result.add(0, new RemoteFile("..", "", 0, 0, true));
+            }
+            return result;
+        }, callBack::onResult, failure -> {
+            UiTaskDiagnostics.failure("fs-list", failure);
+            callBack.onError(failure);
+        });
+    }
+
+    protected abstract String side();
+
+    protected void mkdirOwned(String parent, String child, java.util.function.Consumer<Boolean> success,
+                              java.util.function.Consumer<Exception> failure) {
+        final IHfxEngine service = engine;
+        final String side = side();
+        tasks.submit(tasks.epoch(), () -> {
+            IpcPayloads.OkResult result = EngineIpcHelper.unwrap(
+                    service.mkdir(side, parent, child), IpcPayloads.OkResult.class);
+            return result != null && result.ok;
+        }, success, error -> {
+            UiTaskDiagnostics.failure("fs-mkdir", error);
+            failure.accept(error);
+        });
+    }
+
+    public void dispose() {
+        tasks.close();
+        taskHandler.removeCallbacksAndMessages(null);
+        if (deletionProgress != null) {
+            deletionProgress.dismiss();
+            deletionProgress = null;
+        }
     }
 
     public void setOnToTransferListener(OnConfirmFileSelectionListener onConfirmFileSelectionListener) {

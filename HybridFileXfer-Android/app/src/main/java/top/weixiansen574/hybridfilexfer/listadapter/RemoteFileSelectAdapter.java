@@ -61,24 +61,17 @@ public class RemoteFileSelectAdapter extends FileSelectAdapter {
 
     @Override
     public void mkdir(String parent, String child) {
-        new Thread(() -> {
-            try {
-                IpcPayloads.OkResult res = EngineIpcHelper.unwrap(
-                        engine.mkdir("remote", parent, child), IpcPayloads.OkResult.class);
-                boolean success = res != null && res.ok;
-                context.runOnUiThread(() -> {
-                    if (success) {
-                        Toast.makeText(context, R.string.chuang_jian_cheng_gong, Toast.LENGTH_SHORT).show();
-                        refresh();
-                    } else {
-                        Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show();
-                    }
-                });
-            } catch (Exception e) {
-                context.runOnUiThread(this::onConnectionLost);
+        mkdirOwned(parent, child, success -> {
+            if (success) {
+                Toast.makeText(context, R.string.chuang_jian_cheng_gong, Toast.LENGTH_SHORT).show();
+                refresh();
+            } else {
+                Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show();
             }
-        }).start();
+        }, failure -> onConnectionLost());
     }
+
+    @Override protected String side() { return "remote"; }
 
     private void onConnectionLost() {
         if (context.isFinishing() || context.isDestroyed()) {

@@ -72,7 +72,7 @@ public class IOServiceImpl extends IIOService.Stub {
             }
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_WRITE_ONLY);
         } catch (IOException e) {
-            e.printStackTrace();
+            UiTaskDiagnostics.failure("io-open-write", e);
             return null;
         }
     }
@@ -81,7 +81,7 @@ public class IOServiceImpl extends IIOService.Stub {
         try {
             return ParcelFileDescriptor.open(new File(path), ParcelFileDescriptor.MODE_WRITE_ONLY);
         } catch (IOException e) {
-            e.printStackTrace();
+            UiTaskDiagnostics.failure("io-open-existing", e);
             return null;
         }
     }
@@ -90,7 +90,7 @@ public class IOServiceImpl extends IIOService.Stub {
         try {
             return ParcelFileDescriptor.open(new File(path),ParcelFileDescriptor.MODE_READ_ONLY);
         } catch (FileNotFoundException e) {
-            e.printStackTrace();
+            UiTaskDiagnostics.failure("io-open-read", e);
             return null;
         }
     }
