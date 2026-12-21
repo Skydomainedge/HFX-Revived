@@ -32,6 +32,10 @@ public abstract class WriteFileCall implements Callable<Void> {
     private final int maxOpenFiles;
     private boolean canceled = false;
     private volatile String cancelErrorMessage = null;
+    private volatile boolean explicitCancellation;
+    private volatile boolean peerInterrupted;
+    private boolean writerReturned;
+    private boolean deferPeerCleanup = true;
 
     private final Map<Integer, FileWriteState> activeFiles = new HashMap<>();
     private final LinkedHashMap<Integer, FileWriteState> openPool = new LinkedHashMap<>(16, 0.75f, true);
@@ -62,6 +66,7 @@ public abstract class WriteFileCall implements Callable<Void> {
         long writtenBytes = 0;
         long cursor = -1;
         OpenFileHandle handle;
+        ReceiveFile receiveFile;
 
         FileWriteState(int fileIndex, String path, long lastModified, long totalSize, long expectedBlocks) {
             this.fileIndex = fileIndex;
@@ -91,6 +96,7 @@ public abstract class WriteFileCall implements Callable<Void> {
 
     @Override
     public Void call() throws Exception {
+        Exception pending = null;
         try {
             FileBlock block = takeBlock();
             while (block != null) {
@@ -111,11 +117,27 @@ public abstract class WriteFileCall implements Callable<Void> {
             if (!canceled) {
                 finalizeAllRemaining();
             }
-        } catch (IOException e) {
-            cancel();
+        } catch (Exception e) {
+            pending = e;
+            if (e instanceof IOException) cancel();
             throw e;
         } finally {
-            closeAllOpenHandlesQuietly();
+            synchronized (this) {
+                try {
+                    closeAllOpenHandlesQuietly();
+                    // Old peers also send INTERRUPT after a broken sibling rail. Only the
+                    // existing final control acknowledgement confirms explicit user cancel.
+                    if (!peerInterrupted || explicitCancellation || !deferPeerCleanup) {
+                        try { releaseIncomplete(explicitCancellation); }
+                        catch (Exception cleanup) {
+                            if (pending != null) pending.addSuppressed(cleanup);
+                            else throw cleanup;
+                        }
+                    }
+                } finally {
+                    writerReturned = true;
+                }
+            }
         }
         return null;
     }
@@ -164,8 +186,8 @@ public abstract class WriteFileCall implements Callable<Void> {
 
             if (state.isComplete()) {
                 closeHandleForState(state);
+                state.receiveFile.complete(state.lastModified);
                 activeFiles.remove(state.fileIndex);
-                setFileLastModified(state.path, state.lastModified);
             }
         } finally {
             recycleBuffer(data);
@@ -192,8 +214,8 @@ public abstract class WriteFileCall implements Callable<Void> {
             }
         }
 
-        boolean preallocate = !state.preallocated;
-        OpenFileHandle handle = openWritableFile(state.path, state.totalSize, preallocate);
+        if (state.receiveFile == null) state.receiveFile = beginReceiveFile(state.path, state.totalSize);
+        OpenFileHandle handle = state.receiveFile.open();
         state.preallocated = true;
         state.handle = handle;
         state.cursor = 0;
@@ -215,10 +237,10 @@ public abstract class WriteFileCall implements Callable<Void> {
 
     private void finalizeAllRemaining() throws Exception {
         List<FileWriteState> remaining = new ArrayList<>(activeFiles.values());
-        activeFiles.clear();
         for (FileWriteState state : remaining) {
             closeHandleForState(state);
-            setFileLastModified(state.path, state.lastModified);
+            state.receiveFile.complete(state.lastModified);
+            activeFiles.remove(state.fileIndex);
         }
         // Re-apply directory mtimes in reverse order since creating child files updates parent mtime
         for (int i = createdDirs.size() - 1; i >= 0; i--) {
@@ -271,8 +293,42 @@ public abstract class WriteFileCall implements Callable<Void> {
     }
 
     public synchronized void cancelWithError(String reason) {
+        explicitCancellation = true;
         this.cancelErrorMessage = (reason != null && !reason.isEmpty()) ? reason : "Transfer cancelled";
         cancel();
+    }
+
+    /** Keeps the existing interrupted-frame/control acknowledgement sequence unchanged. */
+    public synchronized void cancelByPeer() {
+        peerInterrupted = true;
+        cancel();
+    }
+
+    /** Called after the writer has returned; false preserves partials on ambiguous disconnects. */
+    public synchronized void finishPeerInterruption(boolean confirmedUserCancellation) throws IOException {
+        if (!peerInterrupted) return;
+        if (!writerReturned) {
+            deferPeerCleanup = false;
+            if (confirmedUserCancellation) throw new IOException("Writer still active during cancellation acknowledgement");
+            return;
+        }
+        try { releaseIncomplete(confirmedUserCancellation); }
+        catch (Exception failure) { throw new IOException("Receive cleanup failed", failure); }
+    }
+
+    public boolean hadPeerInterruption() { return peerInterrupted; }
+
+    private void releaseIncomplete(boolean explicit) throws Exception {
+        Exception cleanup = null;
+        for (FileWriteState state : activeFiles.values()) {
+            if (state.receiveFile == null) continue;
+            try { state.receiveFile.abort(explicit); state.receiveFile = null; }
+            catch (Exception failure) {
+                if (cleanup == null) cleanup = failure;
+                else cleanup.addSuppressed(failure);
+            }
+        }
+        if (cleanup != null) throw cleanup;
     }
 
     public synchronized boolean isCanceled() {
@@ -347,4 +403,17 @@ public abstract class WriteFileCall implements Callable<Void> {
     protected abstract OpenFileHandle openWritableFile(String path, long totalSize, boolean preallocate) throws Exception;
 
     protected abstract boolean setFileLastModified(String path, long time) throws Exception;
+
+    protected ReceiveFile beginReceiveFile(final String path, final long size) throws Exception {
+        return new ReceiveFile() {
+            private boolean first = true;
+            @Override public OpenFileHandle open() throws Exception {
+                OpenFileHandle handle = openWritableFile(path, size, first);
+                first = false;
+                return handle;
+            }
+            @Override public void complete(long modified) throws Exception { setFileLastModified(path, modified); }
+            @Override public void abort(boolean explicit) { }
+        };
+    }
 }

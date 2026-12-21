@@ -11,6 +11,7 @@ import java.util.concurrent.LinkedBlockingDeque;
 import top.weixiansen574.hybridfilexfer.aidl.IIOService;
 import top.weixiansen574.hybridfilexfer.core.OpenFileHandle;
 import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
+import top.weixiansen574.hybridfilexfer.core.ReceiveFile;
 
 public class DroidWriteFileCall extends WriteFileCall {
     private final IIOService ioService;
@@ -34,6 +35,29 @@ public class DroidWriteFileCall extends WriteFileCall {
         if (exception != null) {
             throw new IOException(exception);
         }
+    }
+
+    @Override
+    protected ReceiveFile beginReceiveFile(String path,long size) throws Exception {
+        final long id=ioService.beginReceive(path,size);
+        if(id<=0)throw new IOException("Owned receive unavailable");
+        return new ReceiveFile() {
+            private boolean finished;
+            @Override public OpenFileHandle open() throws Exception {
+                ParcelFileDescriptor descriptor=ioService.openReceive(id);
+                if(descriptor==null)throw new IOException("Owned receive open failed");
+                FileOutputStream stream=new FileOutputStream(descriptor.getFileDescriptor());
+                return new DroidOpenFileHandle(descriptor,stream,stream.getChannel());
+            }
+            @Override public void complete(long modified) throws Exception {
+                if(!ioService.completeReceive(id,modified))throw new IOException("Receive commit failed safely");
+                finished=true;
+            }
+            @Override public void abort(boolean explicit) throws Exception {
+                if(!finished && !ioService.abortReceive(id,explicit))throw new IOException("Receive cleanup failed safely");
+                finished=true;
+            }
+        };
     }
 
     @Override

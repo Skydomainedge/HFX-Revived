@@ -98,7 +98,7 @@ public class ReceiveFileCall implements Callable<Void> {
                                 System.currentTimeMillis() - startTime);
                         return null;
                     case TransferIdentifiers.END_OF_INTERRUPTED:
-                        writeFileCall.cancel();
+                        writeFileCall.cancelByPeer();
                         callback.onChannelError(iName, TransferFileCallback.ERROR_TYPE_INTERRUPT, null);
                         return null;
                     case TransferIdentifiers.END_OF_READ_ERROR:

@@ -29,6 +29,25 @@ public class IOServiceImpl extends IIOService.Stub {
     public static final int CHUNK_SIZE = 1000;
     private final AtomicInteger localFileListSliceId = new AtomicInteger(1);
     private final Map<Integer, List<ParcelableRemoteFile>> localFileListSliceMap = new HashMap<>();
+    private long nextReceive=1;
+    private final Map<Long,OwnedReceiveFile> receives=new HashMap<>();
+
+    public synchronized long beginReceive(String path,long size) {
+        try {OwnedReceiveFile file=new OwnedReceiveFile(path,size);long id=nextReceive++;receives.put(id,file);return id;}
+        catch(IOException failure){return 0;}
+    }
+    public synchronized ParcelFileDescriptor openReceive(long id) {
+        OwnedReceiveFile file=receives.get(id);if(file==null)return null;
+        try{return file.open();}catch(IOException failure){return null;}
+    }
+    public synchronized boolean completeReceive(long id,long modified) {
+        OwnedReceiveFile file=receives.get(id);if(file==null)return false;
+        try{file.complete(modified);receives.remove(id);return true;}catch(IOException failure){return false;}
+    }
+    public synchronized boolean abortReceive(long id,boolean explicit) {
+        OwnedReceiveFile file=receives.get(id);if(file==null)return false;
+        try{file.abort(explicit);receives.remove(id);return true;}catch(IOException failure){return false;}
+    }
 
     public void destroy(){
         System.exit(0);

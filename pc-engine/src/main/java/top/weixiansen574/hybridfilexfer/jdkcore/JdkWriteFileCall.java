@@ -9,6 +9,7 @@ import java.util.concurrent.LinkedBlockingDeque;
 
 import top.weixiansen574.hybridfilexfer.core.OpenFileHandle;
 import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
+import top.weixiansen574.hybridfilexfer.core.ReceiveFile;
 
 public class JdkWriteFileCall extends WriteFileCall {
 
@@ -33,6 +34,11 @@ public class JdkWriteFileCall extends WriteFileCall {
     @Override
     protected void tryMkdirs(String path) throws Exception {
         mkdirOrThrow(new File(path));
+    }
+
+    @Override
+    protected ReceiveFile beginReceiveFile(String path, long size) throws Exception {
+        return new OwnedReceiveFile(path,size);
     }
 
     @Override

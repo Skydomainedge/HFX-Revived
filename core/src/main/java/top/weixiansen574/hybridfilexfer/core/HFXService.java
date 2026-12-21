@@ -992,6 +992,7 @@ public abstract class HFXService {
             try {
                 ctChannel.writeBoolean(true);
                 if (ctChannel.readBoolean()) {
+                    if (writeFileCall.hadPeerInterruption()) throw new IOException("Interrupted transfer cannot complete successfully");
                     long totalDownloadTraffic = 0;
                     for (TransferConnection connection : connections) {
                         totalDownloadTraffic += connection.resetTotalTrafficInfo().downloadTraffic;
@@ -999,7 +1000,9 @@ public abstract class HFXService {
                     long elapsed = Math.max(1L, System.currentTimeMillis() - startTime);
                     callback.onComplete(false, totalDownloadTraffic, elapsed);
                 } else {
-                    callback.onReadFileError(ctChannel.readUTF());
+                    String error = ctChannel.readUTF();
+                    writeFileCall.finishPeerInterruption("Transfer cancelled".equals(error));
+                    callback.onReadFileError(error);
                 }
                 return true;
             } catch (IOException e) {
@@ -1013,6 +1016,7 @@ public abstract class HFXService {
             this.transferInProgress = false;
             this.activeWriteFileCall = null;
             this.activeTransferThreads = Collections.emptyList();
+            writeFileCall.finishPeerInterruption(false);
         }
     }
 

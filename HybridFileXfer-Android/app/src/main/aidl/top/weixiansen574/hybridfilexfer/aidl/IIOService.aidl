@@ -18,5 +18,9 @@ interface IIOService {
     boolean isFile(String path) = 10;
     String getFileParent(String path) = 11;
     ParcelFileDescriptor openExistingWriteableFile(String path) = 14;
+    long beginReceive(String path, long length) = 15;
+    ParcelFileDescriptor openReceive(long handle) = 16;
+    boolean completeReceive(long handle, long modified) = 17;
+    boolean abortReceive(long handle, boolean explicitCancellation) = 18;
     void destroy() = 16777114;
 }
