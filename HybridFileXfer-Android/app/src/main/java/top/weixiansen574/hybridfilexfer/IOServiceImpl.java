@@ -30,9 +30,12 @@ public class IOServiceImpl extends IIOService.Stub {
     private final AtomicInteger localFileListSliceId = new AtomicInteger(1);
     private final Map<Integer, List<ParcelableRemoteFile>> localFileListSliceMap = new HashMap<>();
     private long nextReceive=1;
+    // At most 256 identity descriptors per service, independent of the data-channel LRU.
+    static final int MAX_ACTIVE_RECEIVES=128;
     private final Map<Long,OwnedReceiveFile> receives=new HashMap<>();
 
     public synchronized long beginReceive(String path,long size) {
+        if(receives.size()>=MAX_ACTIVE_RECEIVES)return 0;
         try {OwnedReceiveFile file=new OwnedReceiveFile(path,size);long id=nextReceive++;receives.put(id,file);return id;}
         catch(IOException failure){return 0;}
     }
@@ -41,15 +44,21 @@ public class IOServiceImpl extends IIOService.Stub {
         try{return file.open();}catch(IOException failure){return null;}
     }
     public synchronized boolean completeReceive(long id,long modified) {
-        OwnedReceiveFile file=receives.get(id);if(file==null)return false;
-        try{file.complete(modified);receives.remove(id);return true;}catch(IOException failure){return false;}
+        OwnedReceiveFile file=receives.remove(id);if(file==null)return false;
+        try{file.complete(modified);return true;}catch(IOException failure){return false;}
     }
     public synchronized boolean abortReceive(long id,boolean explicit) {
-        OwnedReceiveFile file=receives.get(id);if(file==null)return false;
-        try{file.abort(explicit);receives.remove(id);return true;}catch(IOException failure){return false;}
+        OwnedReceiveFile file=receives.remove(id);if(file==null)return false;
+        try{file.abort(explicit);return true;}catch(IOException failure){return false;}
+    }
+
+    synchronized void closeReceives() {
+        try {for(OwnedReceiveFile file:receives.values())try{file.abort(false);}catch(IOException ignored){ }}
+        finally {receives.clear();}
     }
 
     public void destroy(){
+        closeReceives();
         System.exit(0);
     }
 

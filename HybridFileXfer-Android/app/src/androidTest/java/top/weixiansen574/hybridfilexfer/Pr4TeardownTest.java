@@ -125,22 +125,87 @@ public class Pr4TeardownTest {
             String conflict=root+"/conflict";
             long pending=io.beginReceive(conflict,4);writeReceive(io,pending,0,new byte[]{1,2,3,4});
             try(android.os.ParcelFileDescriptor.AutoCloseOutputStream stream=new android.os.ParcelFileDescriptor.AutoCloseOutputStream(io.createAndOpenWriteableFile(conflict,2))) {stream.write(new byte[]{7,7});}
-            assertFalse(io.completeReceive(pending,1730000000000L));assertTrue(io.abortReceive(pending,true));
+            assertFalse(io.completeReceive(pending,1730000000000L));assertFalse(io.abortReceive(pending,true));
             assertArrayEquals(new byte[]{7,7},readSynthetic(io,conflict));
             long rebound=io.beginReceive(root+"/rebound",4);assertTrue(rebound>0);
             String stage=null;
             for(int slice:io.listFiles(root))for(ParcelableRemoteFile child:io.getAndRemoveFileListSlice(slice))
                 if(child.isDirectory() && child.getName().startsWith(".hfx-receive-"))stage=child.getPath()+"/data";
             assertNotNull(stage);
-            // Hold the original inode open to prevent inode reuse while replacing only this test's staging entry.
-            try(android.os.ParcelFileDescriptor original=io.openReceive(rebound)) {
-                assertTrue(io.deleteFile(stage));
-                try(android.os.ParcelFileDescriptor.AutoCloseOutputStream stream=new android.os.ParcelFileDescriptor.AutoCloseOutputStream(io.createAndOpenWriteableFile(stage,2))) {stream.write(new byte[]{6,6});}
-                assertFalse(io.abortReceive(rebound,true));assertFalse(io.completeReceive(rebound,0));
-                assertArrayEquals(new byte[]{6,6},readSynthetic(io,stage));assertFalse(io.fileExists(root+"/rebound"));
-            }
+            // Evict/close the sole client channel; only production may pin the identity.
+            writeReceive(io,rebound,0,new byte[]{1,2,3,4});
+            assertTrue(io.deleteFile(stage));
+            try(android.os.ParcelFileDescriptor.AutoCloseOutputStream stream=new android.os.ParcelFileDescriptor.AutoCloseOutputStream(io.createAndOpenWriteableFile(stage,2))) {stream.write(new byte[]{6,6});}
+            assertNull(io.openReceive(rebound));
+            assertFalse(io.abortReceive(rebound,true));assertFalse(io.completeReceive(rebound,0));
+            assertArrayEquals(new byte[]{6,6},readSynthetic(io,stage));assertFalse(io.fileExists(root+"/rebound"));
             note("PR4_RECEIVE root_binder=true actual_shared_storage=true cancel_absent=true normal_bytes=true overwrite_bytes=true partial_prefix_preserved=true publication_conflict_preserved=true staging_rebind_preserved=true");
         } finally {assertTrue(io.deleteFile(root));}
+    }
+
+    private static void assertPinsClosed(OwnedReceiveFile file,android.os.ParcelFileDescriptor pin,
+                                         android.os.ParcelFileDescriptor directory) throws Exception {
+        assertNull(field(file,"identityPin"));assertNull(field(file,"directoryPin"));
+        assertFalse(pin.getFileDescriptor().valid());
+        if(directory!=null)assertFalse(directory.getFileDescriptor().valid());
+    }
+
+    @Test public void receiveIdentityPinsAndCompletionInterleaving() throws Exception {
+        java.io.File root=java.nio.file.Files.createTempDirectory(ctx.getCacheDir().toPath(),"pr4-pins-").toFile();
+        IOServiceImpl io=new IOServiceImpl();
+        try {
+            java.io.File target=new java.io.File(root,"existing"),moved=new java.io.File(root,"moved");
+            java.nio.file.Files.write(target.toPath(),new byte[]{1,2,3,4});
+            OwnedReceiveFile receive=new OwnedReceiveFile(target.getPath(),4);
+            android.os.ParcelFileDescriptor pin=(android.os.ParcelFileDescriptor)field(receive,"identityPin");
+            long replacementTime=1720000000000L;
+            boolean refused=false;
+            try {receive.complete(1730000000000L,()->{
+                assertTrue(target.renameTo(moved));
+                try {java.nio.file.Files.write(target.toPath(),new byte[]{9,9});}
+                catch(java.io.IOException failure){throw new AssertionError(failure);}
+                assertTrue(target.setLastModified(replacementTime));
+            });}catch(java.io.IOException expected){refused=true;}
+            assertTrue("rebind between validation and metadata must fail completion",refused);
+            assertArrayEquals(new byte[]{9,9},java.nio.file.Files.readAllBytes(target.toPath()));
+            assertEquals(replacementTime,target.lastModified());assertEquals(1730000000000L,moved.lastModified());
+            assertPinsClosed(receive,pin,null);
+
+            // No test descriptor is opened: unlink/recreate cannot recycle the pinned inode.
+            java.io.File cancelled=new java.io.File(root,"rebound");
+            receive=new OwnedReceiveFile(cancelled.getPath(),4);
+            pin=(android.os.ParcelFileDescriptor)field(receive,"identityPin");
+            android.os.ParcelFileDescriptor directory=(android.os.ParcelFileDescriptor)field(receive,"directoryPin");
+            java.io.File data=(java.io.File)field(receive,"data");
+            long originalInode=android.system.Os.fstat(pin.getFileDescriptor()).st_ino;
+            for(int i=0;i<32;i++) {
+                assertTrue(data.delete());java.nio.file.Files.write(data.toPath(),new byte[]{6,6});
+                assertTrue(originalInode!=android.system.Os.lstat(data.getPath()).st_ino);
+            }
+            refused=false;try{receive.abort(true);}catch(java.io.IOException expected){refused=true;}
+            assertTrue(refused);assertArrayEquals(new byte[]{6,6},java.nio.file.Files.readAllBytes(data.toPath()));
+            assertPinsClosed(receive,pin,directory);
+
+            java.util.Map<?,?> leases=(java.util.Map<?,?>)field(io,"receives");
+            for(int i=0;i<IOServiceImpl.MAX_ACTIVE_RECEIVES;i++)
+                assertTrue(io.beginReceive(new java.io.File(root,"lease-"+i).getPath(),0)>0);
+            assertEquals(IOServiceImpl.MAX_ACTIVE_RECEIVES,leases.size());
+            java.io.File overflow=new java.io.File(root,"overflow");
+            assertEquals(0,io.beginReceive(overflow.getPath(),0));assertFalse(overflow.exists());
+            java.util.List<android.os.ParcelFileDescriptor> pins=new java.util.ArrayList<>();
+            for(Object lease:leases.values()) {
+                pins.add((android.os.ParcelFileDescriptor)field(lease,"identityPin"));
+                pins.add((android.os.ParcelFileDescriptor)field(lease,"directoryPin"));
+            }
+            assertTrue(io.completeReceive(1,1730000000000L));assertTrue(io.abortReceive(2,true));
+            assertFalse(io.completeReceive(3,-1)); // failed metadata must also release its lease
+            assertEquals(IOServiceImpl.MAX_ACTIVE_RECEIVES-3,leases.size());
+            io.closeReceives();assertTrue(leases.isEmpty());
+            for(android.os.ParcelFileDescriptor held:pins)assertFalse(held.getFileDescriptor().valid());
+            assertTrue(io.beginReceive(new java.io.File(root,"capacity-reused").getPath(),0)>0);
+            io.closeReceives();
+            note("PR4_PINS completion_rebind_refused=true replacement_metadata_preserved=true production_pin_only=true inode_recreates=32 capacity=128 pins_max=256 terminal_and_service_release=true capacity_reused=true");
+        }finally {io.closeReceives();assertTrue(io.deleteFile(root.getPath()));}
     }
 
     @Test public void productionStopThroughThreadsBinderAndService() throws Exception {

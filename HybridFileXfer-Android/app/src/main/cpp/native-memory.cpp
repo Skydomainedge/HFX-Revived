@@ -18,12 +18,19 @@ static std::string receive_path(JNIEnv *env,jbyteArray bytes) {
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_top_weixiansen574_hybridfilexfer_ReceiveFileNative_setModified(
+        JNIEnv *,jclass,jint descriptor,jlong modified) {
+    if(modified<0)return EINVAL;
+    struct timespec times[2]={{0,UTIME_OMIT},
+            {static_cast<time_t>(modified/1000),static_cast<long>((modified%1000)*1000000)}};
+    return futimens(descriptor,times)==0?0:errno;
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_top_weixiansen574_hybridfilexfer_ReceiveFileNative_finish(
-        JNIEnv *env,jclass,jboolean publish,jbyteArray directory,jbyteArray target,
+        JNIEnv *env,jclass,jboolean publish,jint from,jbyteArray target,
         jlong dir_device,jlong dir_inode,jlong device,jlong inode) {
-    std::string dir=receive_path(env,directory),dest=receive_path(env,target);
-    int from=open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(from<0)return errno;
+    std::string dest=receive_path(env,target);
     struct stat d{},f{};
     int result=0;
     if(fstat(from,&d)!=0 || fstatat(from,"data",&f,AT_SYMLINK_NOFOLLOW)!=0)result=errno;
@@ -34,7 +41,6 @@ Java_top_weixiansen574_hybridfilexfer_ReceiveFileNative_finish(
         // Atomic no-replace on the actual Android filesystem; unsupported capability stays red.
         if(syscall(SYS_renameat2,from,"data",AT_FDCWD,dest.c_str(),1)!=0)result=errno;
     } else if(unlinkat(from,"data",0)!=0)result=errno;
-    close(from);
     return result;
 }
 //我不会c++，代码由ChatGPT生成
