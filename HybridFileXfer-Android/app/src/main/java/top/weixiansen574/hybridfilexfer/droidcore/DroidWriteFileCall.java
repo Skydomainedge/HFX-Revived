@@ -46,8 +46,7 @@ public class DroidWriteFileCall extends WriteFileCall {
             @Override public OpenFileHandle open() throws Exception {
                 ParcelFileDescriptor descriptor=ioService.openReceive(id);
                 if(descriptor==null)throw new IOException("Owned receive open failed");
-                FileOutputStream stream=new FileOutputStream(descriptor.getFileDescriptor());
-                return new DroidOpenFileHandle(descriptor,stream,stream.getChannel());
+                return openHandle(descriptor);
             }
             @Override public void complete(long modified) throws Exception {
                 if(!ioService.completeReceive(id,modified))throw new IOException("Receive commit failed safely");
@@ -68,9 +67,20 @@ public class DroidWriteFileCall extends WriteFileCall {
         if (pfd == null) {
             throw new IOException("Failed to open writable file via IIOService: " + path);
         }
-        FileOutputStream fos = new FileOutputStream(pfd.getFileDescriptor());
-        FileChannel ch = fos.getChannel();
-        return new DroidOpenFileHandle(pfd, fos, ch);
+        return openHandle(pfd);
+    }
+
+    private static OpenFileHandle openHandle(ParcelFileDescriptor descriptor) {
+        FileOutputStream stream = null;
+        FileChannel channel = null;
+        try {
+            stream = new FileOutputStream(descriptor.getFileDescriptor());
+            channel = stream.getChannel();
+            return new DroidOpenFileHandle(descriptor, stream, channel);
+        } catch (RuntimeException | Error failure) {
+            FileOpenFailure.closeResources(failure, channel, stream, descriptor);
+            throw failure;
+        }
     }
 
     @Override

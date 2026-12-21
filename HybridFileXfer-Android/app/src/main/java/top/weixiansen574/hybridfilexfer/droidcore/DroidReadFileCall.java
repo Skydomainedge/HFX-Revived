@@ -47,13 +47,23 @@ public class DroidReadFileCall extends ReadFileCall {
 
     @Override
     protected FileChannel openFile(String path) throws Exception {
-        pfd = ioService.openReadableFile(path);
-        if (pfd == null) {
+        ParcelFileDescriptor descriptor = ioService.openReadableFile(path);
+        if (descriptor == null) {
             throw new IOException("Failed to open readable file via IIOService: " + path);
         }
-        fileInputStream = new FileInputStream(pfd.getFileDescriptor());
-        channel = fileInputStream.getChannel();
-        return channel;
+        FileInputStream stream = null;
+        FileChannel openedChannel = null;
+        try {
+            stream = new FileInputStream(descriptor.getFileDescriptor());
+            openedChannel = stream.getChannel();
+            pfd = descriptor;
+            fileInputStream = stream;
+            channel = openedChannel;
+            return openedChannel;
+        } catch (RuntimeException | Error failure) {
+            FileOpenFailure.closeResources(failure, openedChannel, stream, descriptor);
+            throw failure;
+        }
     }
 
     @Override
