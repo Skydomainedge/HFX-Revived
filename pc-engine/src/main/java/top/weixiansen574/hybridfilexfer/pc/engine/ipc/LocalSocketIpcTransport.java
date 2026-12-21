@@ -397,11 +397,23 @@ public class LocalSocketIpcTransport implements AutoCloseable {
         public String readLine() throws IOException {
             lineBuf.reset();
             boolean overflow = false;
-            int seenBytes = 0;
             while (true) {
                 while (readBuf.hasRemaining()) {
-                    byte b = readBuf.get();
-                    if (b == '\n') {
+                    int start = readBuf.position();
+                    int end = start;
+                    while (end < readBuf.limit() && readBuf.get(end) != '\n') end++;
+                    int count = end - start;
+                    if (!overflow) {
+                        if (count > maxLineBytes - lineBuf.size()) {
+                            overflow = true;
+                            lineBuf.reset();
+                        } else {
+                            lineBuf.write(readBuf.array(), start, count);
+                        }
+                    }
+                    readBuf.position(end);
+                    if (end < readBuf.limit()) {
+                        readBuf.get(); // Consume LF even when discarding an oversized frame.
                         if (overflow) {
                             throw new FrameTooLargeException("NDJSON frame exceeded " + maxLineBytes + " bytes");
                         }
@@ -411,13 +423,6 @@ public class LocalSocketIpcTransport implements AutoCloseable {
                             len--;
                         }
                         return new String(raw, 0, len, StandardCharsets.UTF_8);
-                    }
-                    seenBytes++;
-                    if (seenBytes > maxLineBytes) {
-                        overflow = true;
-                        lineBuf.reset();
-                    } else if (!overflow) {
-                        lineBuf.write(b);
                     }
                 }
                 if (eof) {

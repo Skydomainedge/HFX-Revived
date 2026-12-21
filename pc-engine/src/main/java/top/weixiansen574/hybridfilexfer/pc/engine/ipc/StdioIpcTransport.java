@@ -1,6 +1,5 @@
 package top.weixiansen574.hybridfilexfer.pc.engine.ipc;
 
-import java.io.BufferedInputStream;
 import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -47,16 +46,15 @@ public class StdioIpcTransport implements AutoCloseable {
         if (!running.compareAndSet(false, true)) {
             throw new IllegalStateException("StdioIpcTransport is already running");
         }
-        BufferedInputStream in = new BufferedInputStream(inputStream, 8192);
+        BoundedLineReader reader = new BoundedLineReader(inputStream, IpcFrameLimits.MAX_FRAME_BYTES);
         BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(outputStream, StandardCharsets.UTF_8));
         this.activeWriter = writer;
 
         JsonRpcDispatcher.EventSink sink = this::writeLineQuietly;
         dispatcher.addSubscriber(sink);
         try {
-            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
             while (running.get()) {
-                BoundedLineOutcome outcome = readBoundedUtf8Line(in, lineBuf, IpcFrameLimits.MAX_FRAME_BYTES);
+                BoundedLineOutcome outcome = reader.readLine();
                 if (outcome.eof && !outcome.hasData) {
                     break;
                 }
@@ -91,7 +89,7 @@ public class StdioIpcTransport implements AutoCloseable {
         }
     }
 
-    private static final class BoundedLineOutcome {
+    static final class BoundedLineOutcome {
         final String line;
         final boolean eof;
         final boolean hasData;
@@ -105,35 +103,49 @@ public class StdioIpcTransport implements AutoCloseable {
         }
     }
 
-    private static BoundedLineOutcome readBoundedUtf8Line(InputStream in,
-                                                          ByteArrayOutputStream buf,
-                                                          int maxBytes) throws IOException {
-        buf.reset();
-        boolean overflow = false;
-        int seen = 0;
-        while (true) {
-            int b = in.read();
-            if (b < 0) {
-                if (overflow) {
-                    return new BoundedLineOutcome(null, true, true, true);
+    static final class BoundedLineReader {
+        private final InputStream in;
+        private final int maxBytes;
+        private final byte[] readBuf = new byte[8192];
+        private final ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+        private int position;
+        private int limit;
+
+        BoundedLineReader(InputStream in, int maxBytes) {
+            this.in = in;
+            this.maxBytes = maxBytes;
+        }
+
+        BoundedLineOutcome readLine() throws IOException {
+            lineBuf.reset();
+            boolean overflow = false;
+            while (true) {
+                if (position == limit) {
+                    int n = in.read(readBuf, 0, readBuf.length);
+                    if (n <= 0) {
+                        // As with BufferedInputStream.read(), a zero-byte refill is EOF.
+                        if (overflow) return new BoundedLineOutcome(null, true, true, true);
+                        if (lineBuf.size() == 0) return new BoundedLineOutcome(null, true, false, false);
+                        return new BoundedLineOutcome(extractLine(lineBuf), true, true, false);
+                    }
+                    position = 0;
+                    limit = n;
                 }
-                if (seen == 0) {
-                    return new BoundedLineOutcome(null, true, false, false);
+                int start = position;
+                while (position < limit && readBuf[position] != '\n') position++;
+                int count = position - start;
+                if (!overflow) {
+                    if (count > maxBytes - lineBuf.size()) {
+                        overflow = true;
+                        lineBuf.reset();
+                    } else {
+                        lineBuf.write(readBuf, start, count);
+                    }
                 }
-                return new BoundedLineOutcome(extractLine(buf), true, true, false);
-            }
-            if (b == '\n') {
-                if (overflow) {
-                    return new BoundedLineOutcome(null, false, true, true);
+                if (position < limit) {
+                    position++;
+                    return new BoundedLineOutcome(overflow ? null : extractLine(lineBuf), false, true, overflow);
                 }
-                return new BoundedLineOutcome(extractLine(buf), false, true, false);
-            }
-            seen++;
-            if (seen > maxBytes) {
-                overflow = true;
-                buf.reset();
-            } else if (!overflow) {
-                buf.write(b);
             }
         }
     }
