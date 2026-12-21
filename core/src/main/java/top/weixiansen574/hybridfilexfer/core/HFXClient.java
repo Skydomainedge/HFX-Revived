@@ -3,9 +3,7 @@ package top.weixiansen574.hybridfilexfer.core;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
-import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,11 +32,13 @@ import top.weixiansen574.hybridfilexfer.core.callback.ConnectServerCallback;
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcDtos;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2Dtos;
-import top.weixiansen574.hybridfilexfer.core.protocol.DataChannelHandshake;
 import top.weixiansen574.hybridfilexfer.core.protocol.HmacAuth;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
-import top.weixiansen574.hybridfilexfer.core.transport.SocketTuner;
+import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
 
 public abstract class HFXClient extends HFXService {
@@ -85,6 +85,12 @@ public abstract class HFXClient extends HFXService {
     }
 
     public HFXClient(String serverControllerAddress, int serverPort, String homeDir) {
+        this(serverControllerAddress, serverPort, homeDir, new NioTransportProvider());
+    }
+
+    protected HFXClient(String serverControllerAddress, int serverPort, String homeDir,
+                        TransportProvider transportProvider) {
+        super(transportProvider);
         this.serverControllerAddress = serverControllerAddress;
         this.serverPort = serverPort;
         this.homeDir = homeDir;
@@ -209,26 +215,24 @@ public abstract class HFXClient extends HFXService {
     public boolean connect(ConnectServerCallback callback) throws IOException {
         this.adbRailFailedWithNonAdbAlternatives = false;
         this.lastAdbRailFailureReason = null;
-        SocketChannel controlSocket = null;
+        TransportChannel controlSocket = null;
         List<TransferConnection> pendingConnections = null;
         boolean connectSucceeded = false;
         try {
             callback.onConnectingControlChannel(serverControllerAddress, serverPort);
-            controlSocket = SocketChannel.open();
-            SocketTuner.tune(controlSocket);
+            controlSocket = transportProvider.open();
             InetAddress controlRemoteAddr = InetAddress.getByName(serverControllerAddress);
             InetAddress controlBindAddr = resolveControlBindAddress(controlRemoteAddr);
             if (controlBindAddr != null) {
                 try {
-                    controlSocket.bind(new InetSocketAddress(controlBindAddr, 0));
+                    controlSocket.bind(controlBindAddr);
                 } catch (IOException ignored) {
                     // Fall back to OS routing table if local source bind fails
                 }
             }
-            controlSocket.socket().connect(
-                    new InetSocketAddress(controlRemoteAddr, serverPort),
+            controlSocket.connect(controlRemoteAddr, serverPort,
                     ProtocolConstants.SOCKET_CONNECT_TIMEOUT_MS);
-            ctChannel = new DataByteChannel(controlSocket);
+            ctChannel = controlSocket.dataChannel();
 
             byte[] nonceC = HmacAuth.generateRandomBytes(ProtocolConstants.NONCE_LENGTH);
             byte[] clientIdBytes = clientId.getBytes(StandardCharsets.UTF_8);
@@ -571,7 +575,7 @@ public abstract class HFXClient extends HFXService {
         });
 
         final AtomicBoolean aborted = new AtomicBoolean(false);
-        final ConcurrentLinkedQueue<SocketChannel> openedChannels = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<TransportChannel> openedChannels = new ConcurrentLinkedQueue<>();
         List<Future<StreamAttemptResult>> futures = new ArrayList<>(candidateStreams);
         Map<Integer, List<TransferConnection>> perRailConns = new HashMap<>();
         Map<Integer, Exception> perRailError = new HashMap<>();
@@ -590,30 +594,28 @@ public abstract class HFXClient extends HFXService {
                     futures.add(executor.submit(new Callable<StreamAttemptResult>() {
                         @Override
                         public StreamAttemptResult call() {
-                            SocketChannel sc = null;
+                            TransportChannel sc = null;
                             try {
                                 if (aborted.get()) {
                                     throw new IOException("Data channel connect aborted");
                                 }
-                                sc = SocketChannel.open();
+                                sc = transportProvider.open();
                                 openedChannels.add(sc);
                                 if (aborted.get()) {
                                     throw new IOException("Data channel connect aborted");
                                 }
-                                SocketTuner.tune(sc);
                                 if (effectiveBind != null) {
-                                    sc.bind(new InetSocketAddress(effectiveBind, 0));
+                                    sc.bind(effectiveBind);
                                 }
-                                sc.socket().connect(
-                                        new InetSocketAddress(rail.address, resolveDataChannelPort(rail)),
+                                sc.connect(rail.address, resolveDataChannelPort(rail),
                                         connectTimeoutMs);
-                                DataChannelHandshake.writeClientHelloAndAwaitAck(
+                                DataChannelRegistration.writeClientHelloAndAwaitAck(
                                         sc, sessionToken, rId, streamIdx, Math.max(connectTimeoutMs, 2000));
                                 if (aborted.get()) {
                                     throw new IOException("Data channel connect aborted");
                                 }
                                 return new StreamAttemptResult(rId, new TransferConnection(
-                                        rId, streamIdx, rail.name, rail.railType, new DataByteChannel(sc)), null);
+                                        rId, streamIdx, rail.name, rail.railType, sc.dataChannel()), null);
                             } catch (Exception e) {
                                 closeQuietly(sc);
                                 return new StreamAttemptResult(rId, null, e);
@@ -684,13 +686,13 @@ public abstract class HFXClient extends HFXService {
 
     private static void abortDataChannelAttempts(AtomicBoolean aborted,
             List<? extends Future<?>> futures, ExecutorService executor,
-            ConcurrentLinkedQueue<SocketChannel> openedChannels) {
+            ConcurrentLinkedQueue<TransportChannel> openedChannels) {
         aborted.set(true);
         for (Future<?> future : futures) {
             future.cancel(true);
         }
         executor.shutdownNow();
-        for (SocketChannel channel : openedChannels) {
+        for (TransportChannel channel : openedChannels) {
             closeQuietly(channel);
         }
     }
@@ -711,7 +713,7 @@ public abstract class HFXClient extends HFXService {
             List<InetAddress> effectiveBinds,
             int totalStreams,
             final byte[] sessionToken,
-            final SocketChannel controlSocket,
+            final TransportChannel controlSocket,
             final boolean hasNonAdbRail,
             final ConnectServerCallback callback) throws IOException {
         for (int i = 0; i < rails.size(); i++) {
@@ -731,7 +733,7 @@ public abstract class HFXClient extends HFXService {
             }
         });
         final AtomicBoolean aborted = new AtomicBoolean(false);
-        final ConcurrentLinkedQueue<SocketChannel> openedChannels = new ConcurrentLinkedQueue<>();
+        final ConcurrentLinkedQueue<TransportChannel> openedChannels = new ConcurrentLinkedQueue<>();
         List<Future<TransferConnection>> futures = new ArrayList<>(totalStreams);
         final AtomicReference<String> firstFailedRail = new AtomicReference<>(null);
         final AtomicReference<InetAddress> firstFailedAddr = new AtomicReference<>(null);
@@ -751,30 +753,28 @@ public abstract class HFXClient extends HFXService {
                     futures.add(executor.submit(new Callable<TransferConnection>() {
                         @Override
                         public TransferConnection call() throws Exception {
-                            SocketChannel sc = null;
+                            TransportChannel sc = null;
                             try {
                                 if (aborted.get()) {
                                     throw new IOException("Data channel connect aborted");
                                 }
-                                sc = SocketChannel.open();
+                                sc = transportProvider.open();
                                 openedChannels.add(sc);
                                 if (aborted.get()) {
                                     throw new IOException("Data channel connect aborted");
                                 }
-                                SocketTuner.tune(sc);
                                 if (effectiveBind != null) {
-                                    sc.bind(new InetSocketAddress(effectiveBind, 0));
+                                    sc.bind(effectiveBind);
                                 }
-                                sc.socket().connect(
-                                        new InetSocketAddress(rail.address, serverPort),
+                                sc.connect(rail.address, serverPort,
                                         ProtocolConstants.SOCKET_CONNECT_TIMEOUT_MS);
-                                DataChannelHandshake.writeClientHelloAndAwaitAck(
+                                DataChannelRegistration.writeClientHelloAndAwaitAck(
                                         sc, sessionToken, rId, streamIdx, ProtocolConstants.DATA_HANDSHAKE_TIMEOUT_MS);
                                 if (aborted.get()) {
                                     throw new IOException("Data channel connect aborted");
                                 }
                                 return new TransferConnection(
-                                        rId, streamIdx, rail.name, rail.railType, new DataByteChannel(sc));
+                                        rId, streamIdx, rail.name, rail.railType, sc.dataChannel());
                             } catch (Exception e) {
                                 closeQuietly(sc);
                                 if (isAdbRail(rail)) {
@@ -835,7 +835,7 @@ public abstract class HFXClient extends HFXService {
     }
 
     private static void abortHandshakeAndAwaitServerClose(DataByteChannel ctrl,
-                                                          SocketChannel controlSocket,
+                                                          TransportChannel controlSocket,
                                                           String failedName) {
         if (ctrl == null) {
             return;
@@ -844,9 +844,8 @@ public abstract class HFXClient extends HFXService {
             ctrl.writeBoolean(false);
             ctrl.writeUTF(failedName != null ? failedName : "unknown");
             if (controlSocket != null && controlSocket.isOpen()) {
-                controlSocket.socket().setSoTimeout(500);
                 try {
-                    controlSocket.socket().getInputStream().read();
+                    controlSocket.awaitPeerClose(500);
                 } catch (IOException ignored) {
                 }
             }

@@ -32,7 +32,9 @@ import top.weixiansen574.hybridfilexfer.core.protocol.HmacAuth;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.hybridfilexfer.core.protocol.SessionAuthProvider;
-import top.weixiansen574.hybridfilexfer.core.transport.SocketTuner;
+import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
 
 /**
@@ -44,6 +46,14 @@ import top.weixiansen574.nio.DataByteChannel;
  * peer command handling via {@link #startControlLoop(ClientCallBack)}.</p>
  */
 public abstract class AbstractHFXServer extends HFXService {
+    protected AbstractHFXServer() {
+        super();
+    }
+
+    protected AbstractHFXServer(TransportProvider transportProvider) {
+        super(transportProvider);
+    }
+
     protected ServerSocketChannel serverSocketChannel;
     protected int remoteFileSystem;
     protected String remoteHomeDir;
@@ -134,7 +144,7 @@ public abstract class AbstractHFXServer extends HFXService {
 
     /** Wraps the owned control socket; overrides must preserve its I/O and close ownership. */
     protected DataByteChannel createHandshakeChannel(SocketChannel socket) {
-        return new DataByteChannel(socket);
+        return transportProvider.adapt(socket).dataChannel();
     }
 
     public void startServer(int port,
@@ -186,7 +196,7 @@ public abstract class AbstractHFXServer extends HFXService {
                 run.listener = ssc;
                 this.serverSocketChannel = ssc;
             }
-            SocketTuner.tuneServerSocket(ssc);
+            transportProvider.configureListener(ssc);
             ssc.bind(new InetSocketAddress(port));
         } catch (IOException e) {
             closeQuietly(ssc);
@@ -206,7 +216,6 @@ public abstract class AbstractHFXServer extends HFXService {
             boolean committed = false;
             try {
                 ownPendingSocket(ssc, controlSocket);
-                SocketTuner.tune(controlSocket);
                 ctrl = createHandshakeChannel(controlSocket);
                 byte[] magic = new byte[4];
                 ctrl.readFully(magic);
@@ -633,9 +642,10 @@ public abstract class AbstractHFXServer extends HFXService {
                             boolean socketHandedOff = false;
                             try {
                                 ownPendingSocket(ssc, dataSc);
+                                TransportChannel dataTransport = transportProvider.adapt(dataSc);
                                 DataChannelHandshake.DataHello hello =
-                                        DataChannelHandshake.readClientHelloWithTimeout(
-                                                dataSc, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
+                                        DataChannelRegistration.readClientHelloWithTimeout(
+                                                dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
                                 boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
                                         && hello.railId >= 0
                                         && hello.railId < interfaceList.size()
@@ -644,15 +654,14 @@ public abstract class AbstractHFXServer extends HFXService {
                                         && slots[hello.railId][hello.streamIndex] == null;
                                 if (!valid) {
                                     try {
-                                        DataChannelHandshake.writeServerAck(dataSc, false);
+                                        DataChannelRegistration.writeServerAck(dataTransport, false);
                                     } catch (IOException ignored) {
                                     }
                                     closeQuietly(dataSc);
                                     continue;
                                 }
                                 dataSc.configureBlocking(true);
-                                SocketTuner.tune(dataSc);
-                                DataChannelHandshake.writeServerAck(dataSc, true);
+                                DataChannelRegistration.writeServerAck(dataTransport, true);
 
                                 ServerNetInterface rail = interfaceList.get(hello.railId);
                                 slots[hello.railId][hello.streamIndex] = new TransferConnection(
@@ -660,7 +669,7 @@ public abstract class AbstractHFXServer extends HFXService {
                                         hello.streamIndex,
                                         rail.name,
                                         rail.railType,
-                                        new DataByteChannel(dataSc));
+                                        dataTransport.dataChannel());
                                 socketHandedOff = true;
                                 accepted++;
                                 callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);
@@ -817,9 +826,10 @@ public abstract class AbstractHFXServer extends HFXService {
                             boolean socketHandedOff = false;
                             try {
                                 ownPendingSocket(ssc, dataSc);
+                                TransportChannel dataTransport = transportProvider.adapt(dataSc);
                                 DataChannelHandshake.DataHello hello =
-                                        DataChannelHandshake.readClientHelloWithTimeout(
-                                                dataSc, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
+                                        DataChannelRegistration.readClientHelloWithTimeout(
+                                                dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
                                 boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
                                         && hello.railId >= 0
                                         && hello.railId < interfaceList.size()
@@ -828,15 +838,14 @@ public abstract class AbstractHFXServer extends HFXService {
                                         && slots[hello.railId][hello.streamIndex] == null;
                                 if (!valid) {
                                     try {
-                                        DataChannelHandshake.writeServerAck(dataSc, false);
+                                        DataChannelRegistration.writeServerAck(dataTransport, false);
                                     } catch (IOException ignored) {
                                     }
                                     closeQuietly(dataSc);
                                     continue;
                                 }
                                 dataSc.configureBlocking(true);
-                                SocketTuner.tune(dataSc);
-                                DataChannelHandshake.writeServerAck(dataSc, true);
+                                DataChannelRegistration.writeServerAck(dataTransport, true);
 
                                 ServerNetInterface rail = interfaceList.get(hello.railId);
                                 slots[hello.railId][hello.streamIndex] = new TransferConnection(
@@ -844,7 +853,7 @@ public abstract class AbstractHFXServer extends HFXService {
                                         hello.streamIndex,
                                         rail.name,
                                         rail.railType,
-                                        new DataByteChannel(dataSc));
+                                        dataTransport.dataChannel());
                                 socketHandedOff = true;
                                 accepted++;
                                 callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);

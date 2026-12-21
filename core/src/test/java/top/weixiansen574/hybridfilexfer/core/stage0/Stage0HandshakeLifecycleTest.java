@@ -73,7 +73,7 @@ public class Stage0HandshakeLifecycleTest {
                 Assert.assertTrue("normal negotiation reached gate", reached.await(3, TimeUnit.SECONDS));
                 if (dataHello) silent = SocketChannel.open(new InetSocketAddress("127.0.0.1", server.getBoundPort()));
                 HandshakeTestSupport.awaitRead(worker,
-                        dataHello ? "top.weixiansen574.hybridfilexfer.core.protocol.DataChannelHandshake"
+                        dataHello ? "top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration"
                                 : "top.weixiansen574.nio.DataByteChannel",
                         dataHello ? "readClientHelloWithTimeout" : "readBoolean");
             }

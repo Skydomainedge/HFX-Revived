@@ -32,6 +32,11 @@ public class DataByteChannel implements ByteChannel, GatheringByteChannel, DataI
         return origin;
     }
 
+    /** The actual I/O delegate; getOrigin remains the legacy diagnostic view. */
+    public final ByteChannel getChannel() {
+        return origin;
+    }
+
     @Override
     public int read(ByteBuffer dst) throws IOException {
         return origin.read(dst);

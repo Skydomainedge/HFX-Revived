@@ -5,9 +5,6 @@ import com.google.gson.JsonElement;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.SelectionKey;
-import java.nio.channels.Selector;
-import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -35,8 +32,28 @@ import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2Dtos;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.nio.DataByteChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel.ReadWait;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 
 public abstract class HFXService {
+    protected final TransportProvider transportProvider;
+
+    protected HFXService() {
+        this(new NioTransportProvider());
+    }
+
+    protected HFXService(TransportProvider transportProvider) {
+        if (transportProvider == null) {
+            throw new IllegalArgumentException("transportProvider must not be null");
+        }
+        this.transportProvider = transportProvider;
+    }
+
+    private TransportChannel transport(DataByteChannel channel) {
+        return channel == null ? null : transportProvider.adapt(channel.getChannel());
+    }
     public static final String CLIENT_HEADER = ProtocolConstants.MAGIC_CONTROL;
     public static final int VERSION_CODE = ProtocolConstants.VERSION_CODE;
     public static final long DEFAULT_TRANSFER_ABORT_TIMEOUT_MS = 2500L;
@@ -45,7 +62,7 @@ public abstract class HFXService {
     protected final Object controlLock = new Object();
     private final ReentrantLock controlAccessLock = new ReentrantLock();
     private final Object loopStateLock = new Object();
-    private volatile Selector controlSelector;
+    private volatile ReadWait controlSelector;
     private volatile Thread controlLoopThread;
     private volatile boolean controlLoopRunning = false;
     private boolean localTurnRequested = false;
@@ -101,7 +118,7 @@ public abstract class HFXService {
     private volatile WriteFileCall activeWriteFileCall;
     private volatile boolean transferInProgress = false;
     private volatile List<Thread> activeTransferThreads = Collections.emptyList();
-    private volatile Selector activeTransferControlSelector;
+    private volatile ReadWait activeTransferControlSelector;
 
     protected interface ControlCommandHandler {
         boolean handleCommand(short commandId) throws Exception;
@@ -422,7 +439,7 @@ public abstract class HFXService {
             wfc.cancelWithError("Transfer cancelled");
             signalled = true;
         }
-        Selector transferSel = this.activeTransferControlSelector;
+        ReadWait transferSel = this.activeTransferControlSelector;
         if (transferSel != null) {
             transferSel.wakeup();
         }
@@ -430,7 +447,7 @@ public abstract class HFXService {
     }
 
     /**
-     * Runs a Selector-backed bidirectional control loop that monitors {@code ctChannel} for
+     * Runs a ReadWait-backed bidirectional control loop that monitors {@code ctChannel} for
      * incoming peer commands while safely yielding blocking ownership to local initiators
      * via {@link #executeWithControlLock(ControlAction)}.
      */
@@ -440,19 +457,19 @@ public abstract class HFXService {
 
     protected void runPausableControlLoop(ControlCommandHandler handler, Runnable onLoopStarted) {
         DataByteChannel ch = this.ctChannel;
-        if (ch == null || !(ch.getOrigin() instanceof SocketChannel)) {
+        TransportChannel sc = transport(ch);
+        if (sc == null) {
             if (onLoopStarted != null) {
                 onLoopStarted.run();
             }
-            handler.onLoopExit(new IOException("Control channel does not support Selector-based control loop"));
+            handler.onLoopExit(new IOException("Control channel does not support ReadWait-based control loop"));
             return;
         }
-        SocketChannel sc = (SocketChannel) ch.getOrigin();
-        Selector selector = null;
+        ReadWait selector = null;
         Throwable exitError = null;
         boolean startedNotified = false;
         try {
-            selector = Selector.open();
+            selector = sc.openReadWait();
             synchronized (loopStateLock) {
                 this.controlSelector = selector;
                 this.controlLoopThread = Thread.currentThread();
@@ -484,28 +501,7 @@ public abstract class HFXService {
                     break;
                 }
 
-                SelectionKey key = null;
-                boolean readable = false;
-                try {
-                    sc.configureBlocking(false);
-                    key = sc.register(selector, SelectionKey.OP_READ);
-                    selector.select(250L);
-                    readable = key.isValid() && key.isReadable();
-                } finally {
-                    if (key != null) {
-                        key.cancel();
-                    }
-                    try {
-                        selector.selectNow();
-                    } catch (IOException ignored) {
-                    }
-                    if (sc.isOpen()) {
-                        try {
-                            sc.configureBlocking(true);
-                        } catch (IOException ignored) {
-                        }
-                    }
-                }
+                boolean readable = selector.await(250L);
 
                 if (!controlLoopRunning || !ch.isOpen() || !sc.isOpen()) {
                     break;
@@ -554,7 +550,7 @@ public abstract class HFXService {
     }
 
     protected void stopControlLoop() {
-        Selector sel;
+        ReadWait sel;
         synchronized (loopStateLock) {
             controlLoopRunning = false;
             localTurnRequested = false;
@@ -586,14 +582,14 @@ public abstract class HFXService {
                 localTurnRequested = true;
                 pausedLoop = true;
                 if (controlLoopRunning) {
-                    Selector sel = controlSelector;
+                    ReadWait sel = controlSelector;
                     if (sel != null) {
                         sel.wakeup();
                     }
                     while (!loopPausedForLocal && controlLoopRunning) {
                         try {
                             loopStateLock.wait(100L);
-                            Selector s2 = controlSelector;
+                            ReadWait s2 = controlSelector;
                             if (s2 != null) {
                                 s2.wakeup();
                             }
@@ -655,7 +651,7 @@ public abstract class HFXService {
                 localTurnRequested = true;
                 pausedLoop = true;
                 if (controlLoopRunning) {
-                    Selector sel = controlSelector;
+                    ReadWait sel = controlSelector;
                     if (sel != null) {
                         sel.wakeup();
                     }
@@ -668,7 +664,7 @@ public abstract class HFXService {
                         }
                         try {
                             loopStateLock.wait(Math.min(50L, remaining));
-                            Selector s2 = controlSelector;
+                            ReadWait s2 = controlSelector;
                             if (s2 != null) {
                                 s2.wakeup();
                             }
@@ -741,7 +737,7 @@ public abstract class HFXService {
                     if (dataChannelBroken.compareAndSet(false, true)) {
                         readFileCall.shutdownByConnectionBreak();
                         readThread.interrupt();
-                        Selector sel = activeTransferControlSelector;
+                        ReadWait sel = activeTransferControlSelector;
                         if (sel != null) {
                             sel.wakeup();
                         }
@@ -898,7 +894,7 @@ public abstract class HFXService {
                 @Override
                 public void run() {
                     dataChannelBroken.set(true);
-                    Selector selector = activeTransferControlSelector;
+                    ReadWait selector = activeTransferControlSelector;
                     if (selector != null) {
                         selector.wakeup();
                     }
@@ -1024,18 +1020,15 @@ public abstract class HFXService {
                                                            WriteFileCall writeFileCall, AtomicBoolean dataChannelBroken)
             throws InterruptedException, ExecutionException {
         DataByteChannel channel = this.ctChannel;
-        if (channel == null || !(channel.getOrigin() instanceof SocketChannel)) {
+        TransportChannel socket = transport(channel);
+        if (socket == null) {
             task.get();
             return;
         }
-        SocketChannel socket = (SocketChannel) channel.getOrigin();
-        Selector selector = null;
-        SelectionKey key = null;
+        ReadWait selector = null;
         try {
-            selector = Selector.open();
+            selector = socket.openReadWait();
             this.activeTransferControlSelector = selector;
-            socket.configureBlocking(false);
-            key = socket.register(selector, SelectionKey.OP_READ);
             while (!task.isDone()) {
                 if (dataChannelBroken.get()) {
                     writeFileCall.cancel();
@@ -1043,7 +1036,7 @@ public abstract class HFXService {
                     closeControlChannelQuietly();
                     break;
                 }
-                selector.select(50L);
+                boolean readable = selector.await(50L);
                 if (task.isDone()) {
                     break;
                 }
@@ -1053,13 +1046,13 @@ public abstract class HFXService {
                     closeControlChannelQuietly();
                     break;
                 }
-                if (!channel.isOpen() || !socket.isOpen() || (key.isValid() && key.isReadable())) {
+                if (!channel.isOpen() || !socket.isOpen() || readable) {
                     if (task.isDone()) {
                         break;
                     }
                     ByteBuffer probe = ByteBuffer.allocate(1);
                     try {
-                        int count = socket.read(probe);
+                        int count = selector.read(probe);
                         if (count < 0) {
                             dataChannelBroken.set(true);
                             writeFileCall.cancel();
@@ -1083,22 +1076,9 @@ public abstract class HFXService {
             closeControlChannelQuietly();
         } finally {
             this.activeTransferControlSelector = null;
-            if (key != null) {
-                key.cancel();
-            }
             if (selector != null) {
                 try {
-                    selector.selectNow();
-                } catch (IOException ignored) {
-                }
-                try {
                     selector.close();
-                } catch (IOException ignored) {
-                }
-            }
-            if (socket.isOpen()) {
-                try {
-                    socket.configureBlocking(true);
                 } catch (IOException ignored) {
                 }
             }
@@ -1129,17 +1109,14 @@ public abstract class HFXService {
         if (ch == null || !ch.isOpen()) {
             throw new IOException("Control channel is closed");
         }
-        if (!(ch.getOrigin() instanceof SocketChannel)) {
+        TransportChannel sc = transport(ch);
+        if (sc == null) {
             return ch.readBoolean();
         }
-        SocketChannel sc = (SocketChannel) ch.getOrigin();
-        Selector selector = Selector.open();
-        SelectionKey key = null;
+        ReadWait selector = sc.openReadWait();
         long abortDeadlineMs = 0L;
         this.activeTransferControlSelector = selector;
         try {
-            sc.configureBlocking(false);
-            key = sc.register(selector, SelectionKey.OP_READ);
             while (ch.isOpen() && sc.isOpen()) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IOException("Interrupted waiting for control channel response");
@@ -1156,29 +1133,15 @@ public abstract class HFXService {
                     }
                     waitMs = Math.min(waitMs, remaining);
                 }
-                selector.select(waitMs);
-                if (key.isValid() && key.isReadable()) {
+                if (selector.await(waitMs)) {
                     break;
                 }
             }
         } finally {
             this.activeTransferControlSelector = null;
-            if (key != null) {
-                key.cancel();
-            }
-            try {
-                selector.selectNow();
-            } catch (IOException ignored) {
-            }
             try {
                 selector.close();
             } catch (IOException ignored) {
-            }
-            if (sc.isOpen()) {
-                try {
-                    sc.configureBlocking(true);
-                } catch (IOException ignored) {
-                }
             }
         }
         if (!ch.isOpen() || !sc.isOpen()) {

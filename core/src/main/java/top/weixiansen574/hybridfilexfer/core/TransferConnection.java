@@ -5,6 +5,8 @@ import java.io.IOException;
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.nio.DataByteChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
 
 public class TransferConnection {
     public final int railId;
@@ -70,11 +72,12 @@ public class TransferConnection {
      * send-buffer-stalled data rail tears down immediately without blocking shutdown.
      */
     public void closeAbortively() {
-        try {
-            if (channel.getOrigin() instanceof java.nio.channels.SocketChannel) {
-                ((java.nio.channels.SocketChannel) channel.getOrigin()).socket().setSoLinger(true, 0);
-            }
-        } catch (Exception ignored) {
+        TransportChannel transport = channel.getChannel() instanceof TransportChannel
+                ? (TransportChannel) channel.getChannel()
+                : new NioTransportProvider().adapt(channel.getChannel());
+        if (transport != null) {
+            transport.closeAbortively();
+            return;
         }
         try {
             channel.close();
