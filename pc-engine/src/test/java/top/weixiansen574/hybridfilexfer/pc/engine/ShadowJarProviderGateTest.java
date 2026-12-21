@@ -23,7 +23,7 @@ import java.util.jar.JarFile;
 
 /**
  * Release artifact gate for HFX-Revived v4.5-0 M-0a (TC-01 / G0A-2):
- * 1. :core classes inside hfx-engine shadow JAR are 100% Java 8 (major 52) with zero UI/PrintStream refs.
+ * 1. :core classes inside hfx-engine shadow JAR match the approved release with zero UI/PrintStream refs.
  * 2. Shadow JAR ships exactly one SLF4J 2.0.7 SLF4JServiceProvider (SimpleServiceProvider) and zero 1.7.x binder.
  * 3. SLF4J logging from the shadow JAR writes strictly to stderr and never pollutes stdout NDJSON.
  */
@@ -51,9 +51,14 @@ public class ShadowJarProviderGateTest {
 
     @Test
     public void testShadowJarCoreBytecodeAndSingleSlf4j207Provider() throws Exception {
+        Properties policy = new Properties();
+        try (InputStream input = Files.newInputStream(Paths.get("..", "scripts", "gate-policy.properties"))) {
+            policy.load(input);
+        }
+        int expectedMajor = Integer.parseInt(policy.getProperty("core.release")) + 44;
         Path shadowJar = locateEngineShadowJar();
         int coreClassCount = 0;
-        List<String> nonJava8Core = new ArrayList<>();
+        List<String> mismatchedCore = new ArrayList<>();
         List<String> forbiddenRefs = new ArrayList<>();
         boolean foundLegacyBinder = false;
         String apiVersion = null;
@@ -88,8 +93,8 @@ public class ShadowJarProviderGateTest {
                     coreClassCount++;
                     byte[] bytecode = readAllBytes(jar.getInputStream(entry));
                     int major = readClassMajorVersion(bytecode);
-                    if (major != 52) {
-                        nonJava8Core.add(name + "(major=" + major + ")");
+                    if (major != expectedMajor) {
+                        mismatchedCore.add(name + "(major=" + major + ")");
                     }
                     String latin1 = new String(bytecode, StandardCharsets.ISO_8859_1);
                     if (latin1.contains("android/")
@@ -103,8 +108,8 @@ public class ShadowJarProviderGateTest {
         }
 
         Assert.assertTrue("Expected :core classes inside hfx-engine shadow JAR", coreClassCount >= 80);
-        Assert.assertTrue("All :core classes must be Java 8 (major 52), violations: " + nonJava8Core,
-                nonJava8Core.isEmpty());
+        Assert.assertTrue("All :core classes must match approved major " + expectedMajor + ", violations: " + mismatchedCore,
+                mismatchedCore.isEmpty());
         Assert.assertTrue(":core classes must have zero UI/PrintStream references, violations: " + forbiddenRefs,
                 forbiddenRefs.isEmpty());
         Assert.assertFalse("Legacy SLF4J 1.7.x StaticLoggerBinder must not exist in shadow JAR", foundLegacyBinder);
