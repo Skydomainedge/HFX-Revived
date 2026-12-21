@@ -81,6 +81,7 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
     private String savedRightDir;
     private List<String> connectedRailNames = new ArrayList<>();
     private TransferDialog activeTransferDialog;
+    private final List<AlertDialog> panelDialogs = new ArrayList<>();
     private boolean activeTransferIsUpload = true;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -133,6 +134,7 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
     public void onServiceConnected(ComponentName name, IBinder service) {
         if (tasks.isClosed() || isFinishing() || isDestroyed()) return;
         tasks.invalidateBinding();
+        disposePanels();
         final long binding = tasks.epoch();
         engineCallback = new EngineUiCallback(tasks, binding, this::handleEngineEvent);
         engine = IHfxEngine.Stub.asInterface(service);
@@ -183,6 +185,7 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
         if (leftRVAdapter != null && rightRVAdapter != null) {
             return;
         }
+        final long binding = tasks.epoch();
         // Left pane: Android local storage
         LinearLayoutManager leftLm = new LinearLayoutManager(context);
         leftLm.setOrientation(RecyclerView.VERTICAL);
@@ -208,25 +211,33 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
         rightList.setLayoutAnimation(createListAnimation());
         rightList.setOnTouchListener(rightTouch);
 
-        leftRVAdapter.setOnToTransferListener((selectedItems, dir) -> new AlertDialog.Builder(context)
+        leftRVAdapter.setOnToTransferListener((selectedItems, dir) -> {
+            if (!tasks.isCurrent(binding)) return;
+            ownPanelDialog(new AlertDialog.Builder(context)
                 .setTitle(R.string.que_ren_chuan_shu)
                 .setMessage(getString(R.string.chuan_shu_dao_dian_nao_mu_lu, selectedItems.size(), rightRVAdapter.getCurrentDir()))
                 .setPositiveButton(R.string.ok, (dialog, which) -> {
+                    if (!tasks.isCurrent(binding)) return;
                     leftRVAdapter.cancelSelect();
                     startEngineTransfer("upload", selectedItems, dir, rightRVAdapter.getCurrentDirectory());
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show());
+        });
 
-        rightRVAdapter.setOnToTransferListener((selectedItems, dir) -> new AlertDialog.Builder(context)
+        rightRVAdapter.setOnToTransferListener((selectedItems, dir) -> {
+            if (!tasks.isCurrent(binding)) return;
+            ownPanelDialog(new AlertDialog.Builder(context)
                 .setTitle(R.string.que_ren_chuan_shu)
                 .setMessage(getString(R.string.chuan_shu_dao_shou_ji_mu_lu, selectedItems.size(), leftRVAdapter.getCurrentDir()))
                 .setPositiveButton(R.string.ok, (dialog, which) -> {
+                    if (!tasks.isCurrent(binding)) return;
                     rightRVAdapter.cancelSelect();
                     startEngineTransfer("download", selectedItems, dir, leftRVAdapter.getCurrentDirectory());
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show());
+        });
     }
 
     private LayoutAnimationController createListAnimation() {
@@ -305,11 +316,11 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
             String message = (err != null && err.error != null)
                     ? err.error
                     : getString(R.string.chuan_shu_shi_fa_sheng_yi_chang);
-            new AlertDialog.Builder(context)
+            ownPanelDialog(new AlertDialog.Builder(context)
                     .setTitle("传输异常")
                     .setMessage(message)
                     .setPositiveButton(R.string.ok, null)
-                    .show();
+                    .show());
         } else if (IpcEvents.SESSION_STATE_CHANGED.equals(eventName)) {
             IpcPayloads.SessionStateChangedPayload sc = IpcJson.fromJson(
                     payloadJson, IpcPayloads.SessionStateChangedPayload.class);
@@ -404,6 +415,9 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
         if (leftRVAdapter == null || rightRVAdapter == null) {
             return super.onOptionsItemSelected(item);
         }
+        final long binding = tasks.epoch();
+        final boolean leftFocus = isLeftFocus;
+        final FileSelectAdapter focusedAdapter = leftFocus ? leftRVAdapter : rightRVAdapter;
         if (id == R.id.refresh) {
             if (isLeftFocus) {
                 leftRVAdapter.refresh();
@@ -422,25 +436,30 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
                     .setPositiveButton(R.string.close, null);
             if (isLeftFocus) {
                 builder.setTitle(R.string.ben_di_wen_jian_jia_shu_qian);
-                recyclerView.setAdapter(new BookmarkAdapter(context, builder.show(), leftRVAdapter, engine, false));
+                recyclerView.setAdapter(new BookmarkAdapter(context, ownPanelDialog(builder.show()), leftRVAdapter, engine, false,
+                        () -> tasks.isCurrent(binding), this::ownPanelDialog));
             } else {
                 builder.setTitle(R.string.dian_nao_wen_jian_jia_shu_qian);
-                recyclerView.setAdapter(new BookmarkAdapter(context, builder.show(), rightRVAdapter, engine, true));
+                recyclerView.setAdapter(new BookmarkAdapter(context, ownPanelDialog(builder.show()), rightRVAdapter, engine, true,
+                        () -> tasks.isCurrent(binding), this::ownPanelDialog));
             }
             return true;
         } else if (id == R.id.add_bookmark) {
+            final String path = focusedAdapter.getCurrentDir();
             AlertDialog.Builder builder = new AlertDialog.Builder(context);
             if (isLeftFocus) {
                 builder.setTitle(R.string.que_ren_tian_jia_dao_ben_di_wen_jian_jia_shu_qian_ma)
-                        .setMessage(leftRVAdapter.getCurrentDir())
-                        .setPositiveButton(R.string.ok, (dialog, which) -> addBookmark(false, leftRVAdapter.getCurrentDir()));
+                        .setMessage(path);
             } else {
                 builder.setTitle(R.string.que_ren_tian_jia_dao_dian_nao_wen_jian_jia_shu_qian_ma)
-                        .setMessage(rightRVAdapter.getCurrentDir())
-                        .setPositiveButton(R.string.ok, (dialog, which) -> addBookmark(true, rightRVAdapter.getCurrentDir()));
+                        .setMessage(path);
             }
+            builder.setPositiveButton(R.string.ok, (dialog, which) -> {
+                if (!tasks.isCurrent(binding)) return;
+                addBookmark(!leftFocus, path);
+            });
             builder.setNegativeButton(R.string.cancel, null);
-            builder.show();
+            ownPanelDialog(builder.show());
             return true;
         } else if (id == R.id.mkdir) {
             View dialogView = View.inflate(context, R.layout.edit_text, null);
@@ -448,13 +467,14 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
             String title = isLeftFocus
                     ? context.getString(R.string.create_folder_mobile)
                     : context.getString(R.string.create_folder_computer);
-            AlertDialog dialog = new AlertDialog.Builder(context)
+            AlertDialog dialog = ownPanelDialog(new AlertDialog.Builder(context)
                     .setTitle(title)
                     .setView(dialogView)
                     .setNegativeButton(R.string.cancel, null)
                     .setPositiveButton(R.string.ok, null)
-                    .show();
+                    .show());
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+                if (!tasks.isCurrent(binding)) return;
                 String input = editText.getText().toString();
                 if (TextUtils.isEmpty(input)) {
                     editText.setError(getString(R.string.qing_shu_ru_wen_jian_ming));
@@ -465,11 +485,7 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
                     return;
                 }
                 dialog.dismiss();
-                if (isLeftFocus) {
-                    leftRVAdapter.mkdir(leftRVAdapter.getCurrentDir(), input);
-                } else {
-                    rightRVAdapter.mkdir(rightRVAdapter.getCurrentDir(), input);
-                }
+                focusedAdapter.mkdir(focusedAdapter.getCurrentDir(), input);
             });
         } else if (id == R.id.jump) {
             View dialogView = View.inflate(context, R.layout.edit_text, null);
@@ -478,24 +494,21 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
             String title = isLeftFocus
                     ? context.getString(R.string.jump_path_mobile)
                     : context.getString(R.string.jump_path_computer);
-            AlertDialog dialog = new AlertDialog.Builder(context)
+            AlertDialog dialog = ownPanelDialog(new AlertDialog.Builder(context)
                     .setTitle(title)
                     .setView(dialogView)
                     .setNegativeButton(R.string.cancel, null)
                     .setPositiveButton(R.string.ok, null)
-                    .show();
+                    .show());
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+                if (!tasks.isCurrent(binding)) return;
                 String input = editText.getText().toString();
                 if (TextUtils.isEmpty(input)) {
                     editText.setError(getString(R.string.qing_shu_ru_lu_jing));
                     return;
                 }
                 dialog.dismiss();
-                if (isLeftFocus) {
-                    leftRVAdapter.jump(input);
-                } else {
-                    rightRVAdapter.jump(input);
-                }
+                focusedAdapter.jump(input);
             });
         }
         return super.onOptionsItemSelected(item);
@@ -614,6 +627,9 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
     }
 
     private void disposePanels() {
+        for (AlertDialog dialog : new ArrayList<>(panelDialogs)) dialog.dismiss();
+        panelDialogs.clear();
+        dismissTransferDialogQuietly();
         if (leftRVAdapter != null) {
             savedLeftDir = leftRVAdapter.getCurrentDir();
             leftRVAdapter.dispose();
@@ -624,5 +640,11 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
         }
         leftRVAdapter = null;
         rightRVAdapter = null;
+    }
+
+    private AlertDialog ownPanelDialog(AlertDialog dialog) {
+        panelDialogs.add(dialog);
+        dialog.setOnDismissListener(ignored -> panelDialogs.remove(dialog));
+        return dialog;
     }
 }

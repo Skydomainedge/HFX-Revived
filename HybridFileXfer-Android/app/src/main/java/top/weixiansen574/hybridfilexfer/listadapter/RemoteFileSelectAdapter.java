@@ -12,6 +12,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 
 import top.weixiansen574.hybridfilexfer.EngineIpcHelper;
 import top.weixiansen574.hybridfilexfer.R;
@@ -44,7 +45,7 @@ public class RemoteFileSelectAdapter extends FileSelectAdapter {
 
     @Override
     protected void handleListException(Throwable th) {
-        onConnectionLost();
+        handleRequestFailure(th, R.string.shua_xin_shi_bai);
     }
 
     @Override
@@ -68,19 +69,29 @@ public class RemoteFileSelectAdapter extends FileSelectAdapter {
             } else {
                 Toast.makeText(context, R.string.chuang_jian_shi_bai, Toast.LENGTH_SHORT).show();
             }
-        }, failure -> onConnectionLost());
+        }, failure -> handleRequestFailure(failure, R.string.chuang_jian_shi_bai));
     }
 
     @Override protected String side() { return "remote"; }
 
+    private void handleRequestFailure(Throwable failure, int message) {
+        if (failure instanceof RejectedExecutionException || failure instanceof InterruptedException) {
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show();
+        } else {
+            onConnectionLost();
+        }
+    }
+
     private void onConnectionLost() {
-        if (context.isFinishing() || context.isDestroyed()) {
+        if (isDisposed() || context.isFinishing() || context.isDestroyed()) {
             return;
         }
-        new AlertDialog.Builder(context)
+        ownDialog(new AlertDialog.Builder(context)
                 .setTitle(R.string.chuang_jian_shi_bai)
                 .setMessage(R.string.kong_tong_dao_de_lian_jie_yi_duan_kai__)
                 .setCancelable(false)
-                .setPositiveButton(R.string.ok, (dialog, which) -> context.finish()).show();
+                .setPositiveButton(R.string.ok, (dialog, which) -> {
+                    if (!isDisposed()) context.finish();
+                }).show());
     }
 }

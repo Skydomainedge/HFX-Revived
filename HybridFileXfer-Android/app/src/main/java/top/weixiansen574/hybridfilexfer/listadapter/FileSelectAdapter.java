@@ -59,6 +59,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
     private final android.os.Handler taskHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private final ActivityTaskOwner tasks = new ActivityTaskOwner("hfx-files-ui", taskHandler::post);
     private ProgressDialog deletionProgress;
+    private final List<AlertDialog> dialogs = new ArrayList<>();
 
     public FileSelectAdapter(Activity context, View loadingView, RecyclerView recyclerView, LinearLayoutManager
             linearLayoutManager, Toolbar fileSelectToolbar, View.OnTouchListener onTouchListener,
@@ -102,11 +103,12 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
                         }
                         sb.append("……");
                     }
-                    new AlertDialog.Builder(context)
+                    ownDialog(new AlertDialog.Builder(context)
                             .setTitle(R.string.que_ren_shan_chu)
                             .setMessage(sb.toString())
                             .setNegativeButton(R.string.cancel, null)
                             .setPositiveButton(R.string.ok, (dialog, which) -> {
+                                if (tasks.isClosed()) return;
                                 cancelSelect();
 
                                 ProgressDialog progressDialog = new ProgressDialog(context);
@@ -131,11 +133,11 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
                                     public void onFailed(int index, String file) {
                                         if (tasks.isClosed()) return;
                                         progressDialog.dismiss();
-                                        new AlertDialog.Builder(context)
+                                        ownDialog(new AlertDialog.Builder(context)
                                                 .setTitle(R.string.shan_chu_wen_jian_shi_bai)
                                                 .setMessage(context.getString(R.string.delete_failed_message, index, file))
                                                 .setPositiveButton(R.string.ok, null)
-                                                .show();
+                                                .show());
                                     }
 
                                     @Override
@@ -151,7 +153,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
                                         refresh();
                                     }
                                 }, this, filesToDelete).execute();
-                            }).show();
+                            }).show());
                     return true;
                 });
         fileSelectToolbar.setNavigationOnClickListener(v -> cancelSelect());
@@ -292,7 +294,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
     }
 
     public void cd(String dir) {
-        if (isLoading || positions.isEmpty()) {
+        if (tasks.isClosed() || isLoading || positions.isEmpty()) {
             return;
         }
         loading();
@@ -315,14 +317,14 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
 
             @Override
             public void onError(Throwable th) {
-                isLoading = false;
+                cancelLoading();
                 handleListException(th);
             }
         });
     }
 
     public void jump(String dir) {
-        if (isLoading) {
+        if (tasks.isClosed() || isLoading) {
             return;
         }
         loading();
@@ -344,7 +346,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
 
             @Override
             public void onError(Throwable th) {
-                isLoading = false;
+                cancelLoading();
                 handleListException(th);
             }
         });
@@ -371,14 +373,14 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
 
             @Override
             public void onError(Throwable th) {
-                isLoading = false;
+                cancelLoading();
                 handleListException(th);
             }
         });
     }
 
     public void back() {
-        if (isLoading) {
+        if (tasks.isClosed() || isLoading) {
             return;
         }
         if (positions.size() < 2) {
@@ -408,7 +410,7 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
 
             @Override
             public void onError(Throwable th) {
-                isLoading = false;
+                cancelLoading();
                 handleListException(th);
             }
         });
@@ -460,10 +462,20 @@ public abstract class FileSelectAdapter extends RecyclerView.Adapter<FileSelectA
     public void dispose() {
         tasks.close();
         taskHandler.removeCallbacksAndMessages(null);
+        for (AlertDialog dialog : new ArrayList<>(dialogs)) dialog.dismiss();
+        dialogs.clear();
         if (deletionProgress != null) {
             deletionProgress.dismiss();
             deletionProgress = null;
         }
+    }
+
+    protected boolean isDisposed() { return tasks.isClosed(); }
+
+    protected AlertDialog ownDialog(AlertDialog dialog) {
+        dialogs.add(dialog);
+        dialog.setOnDismissListener(ignored -> dialogs.remove(dialog));
+        return dialog;
     }
 
     public void setOnToTransferListener(OnConfirmFileSelectionListener onConfirmFileSelectionListener) {

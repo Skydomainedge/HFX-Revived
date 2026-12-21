@@ -1,0 +1,271 @@
+package top.weixiansen574.hybridfilexfer;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+
+/** Methods marked by placeholders are copied unchanged from current production sources. */
+public class Pr5UiHarness {
+    @interface NonNull {} @interface NotNull {}
+    static class R { __RESOURCES__ }
+    static class android { static class R { static class id { static final int home=-1; } } }
+    static class TextUtils { static boolean isEmpty(String s){return s==null||s.isEmpty();} }
+    static class Utils { static boolean containsIllegalCharacters(String s){return s.contains("/");} static void sortFiles(List<RemoteFile> r){} }
+    static class ComponentName {} interface IBinder {}
+    static class RemoteException extends Exception {}
+    interface DialogInterface {
+        int BUTTON_POSITIVE=1; void dismiss();
+        interface OnClickListener { void onClick(DialogInterface d,int w); }
+        interface OnDismissListener { void onDismiss(DialogInterface d); }
+    }
+    static class View {
+        static final int VISIBLE=0, INVISIBLE=4, GONE=8;
+        interface OnClickListener {void onClick(View v);} interface OnLongClickListener {boolean onLongClick(View v);} interface OnTouchListener {}
+        OnClickListener click; OnLongClickListener longClick; int visibility; Object child;
+        <T extends View> T findViewById(int id){return (T)child;}
+        static View inflate(Context c,int layout,Object p){View v=new View();v.child=layout==R.layout.edit_text?new EditText():new RecyclerView();return v;}
+        void setOnClickListener(OnClickListener l){click=l;} void setOnLongClickListener(OnLongClickListener l){longClick=l;} void setOnTouchListener(OnTouchListener l){}
+        void setVisibility(int n){visibility=n;} void setAlpha(float a){} View animate(){return this;} View alpha(float a){return this;} View setDuration(long n){return this;}
+    }
+    static class ViewGroup extends View {}
+    static class EditText extends View { String text="";String error; void setText(String s){text=s;}String getText(){return text;}void setError(String s){error=s;} }
+    static class TextView extends View {void setText(String s){}}
+    static class LayoutInflater {static LayoutInflater from(Context c){return new LayoutInflater();}View inflate(int id,ViewGroup p,boolean b){View v=new View();v.child=new TextView();return v;}}
+    static class AlertDialog implements DialogInterface {
+        static final List<AlertDialog> all=new ArrayList<>();
+        final Builder builder; final View button=new View(); boolean showing=true; OnDismissListener dismiss;
+        AlertDialog(Builder b){builder=b;all.add(this);} public void dismiss(){showing=false;if(dismiss!=null)dismiss.onDismiss(this);}
+        void setOnDismissListener(OnDismissListener l){dismiss=l;} View getButton(int n){return button;}
+        void lateConfirm(){if(button.click!=null)button.click.onClick(button);else if(builder.positive!=null)builder.positive.onClick(this,1);}
+        static class Builder {
+            final Context context;View view;DialogInterface.OnClickListener positive;boolean cancelable=true;
+            Builder(Context c){context=c;}Builder setTitle(int s){return this;}Builder setTitle(String s){return this;}
+            Builder setMessage(int s){return this;}Builder setMessage(String s){return this;}Builder setView(View v){view=v;return this;}
+            Builder setCancelable(boolean v){cancelable=v;return this;}Builder setPositiveButton(int s,DialogInterface.OnClickListener l){positive=l;return this;}
+            Builder setNegativeButton(int s,DialogInterface.OnClickListener l){return this;}AlertDialog show(){return new AlertDialog(this);}
+        }
+    }
+    static class Toast {
+        static final int LENGTH_SHORT=0,LENGTH_LONG=1;static int shown;
+        static Toast makeText(Context c,int s,int l){return new Toast();}static Toast makeText(Context c,String s,int l){return new Toast();}void show(){shown++;}
+    }
+    static class Context {String getString(int n,Object... a){return Integer.toString(n);} }
+    static class Activity extends Context {
+        boolean destroyed,finishing;void finish(){finishing=true;}boolean isFinishing(){return finishing;}boolean isDestroyed(){return destroyed;}
+        boolean onOptionsItemSelected(MenuItem i){return false;}protected void onDestroy(){destroyed=true;}void unbindService(Object p){}
+        <T extends View> T findViewById(int id){return (T)new View();}
+    }
+    static class MenuItem {interface Listener {boolean click(MenuItem i);}final int id;Listener listener;MenuItem(int id){this.id=id;}int getItemId(){return id;}void setOnMenuItemClickListener(Listener l){listener=l;}}
+    static class Toolbar extends View {final Menu menu=new Menu();Menu getMenu(){return menu;}void setNavigationOnClickListener(OnClickListener l){}}
+    static class Menu {final Map<Integer,MenuItem> items=new HashMap<>();MenuItem findItem(int id){return items.computeIfAbsent(id,MenuItem::new);}}
+    static class RecyclerView extends View {
+        static final int VERTICAL=1;Object adapter;void setLayoutManager(LinearLayoutManager l){}void setAdapter(Object a){adapter=a;}
+        void setLayoutAnimation(Object o){}void scheduleLayoutAnimation(){}void scrollToPosition(int p){}
+        static class ViewHolder {final View itemView;ViewHolder(View v){itemView=v;}int getAdapterPosition(){return 0;}}
+        abstract static class Adapter<T> {
+            public abstract T onCreateViewHolder(ViewGroup p,int t);public abstract void onBindViewHolder(T h,int p);public abstract int getItemCount();
+            void notifyItemRemoved(int i){}
+        }
+    }
+    static class LinearLayoutManager {LinearLayoutManager(Context c){}void setOrientation(int n){}int findFirstVisibleItemPosition(){return 0;}void scrollToPositionWithOffset(int a,int b){}}
+    static class OnTouchListener implements View.OnTouchListener {OnTouchListener(Object o,boolean b){}}
+    static class Directory {final String path;final int fileSystem;Directory(String p,int f){path=p;fileSystem=f;}Directory parent(){return null;}}
+    static class RemoteFile {RemoteFile(String a,String b,int c,int d,boolean e){}String getPath(){return "/file";} }
+    static class IpcDtos {static class EngineSnapshot {int remoteFileSystem;}}
+    static class IpcPayloads {static class FsListResult {}static class OkResult {boolean ok=true;}}
+    static class IpcV2Dtos {
+        static class QuickPath {String kind="FAVORITE",path="/bookmark",id="1";Boolean available=true;}
+        static class QuickPathsListParams {String side;}static class QuickPathsListResult {List<QuickPath> quickPaths=Arrays.asList(new QuickPath());}
+        static class BookmarksRemoveParams {String id;}static class BookmarksMutationResult {Boolean ok=true;}
+    }
+    static class IpcMethods {static final String FS_QUICK_PATHS_LIST="list",FS_BOOKMARKS_REMOVE="remove";}
+    static class IpcJson {static String toJson(Object o){return "{}";}}
+    static class EngineIpcHelper {
+        static <T> T unwrap(Object result,Class<T> cls) throws Exception {return cls.getDeclaredConstructor().newInstance();}
+        static List<RemoteFile> toRemoteFiles(IpcPayloads.FsListResult r){return new ArrayList<>();}
+    }
+    interface IHfxEngine {
+        Object listFilesJson(String side,String path) throws Exception;Object mkdir(String side,String parent,String child) throws Exception;
+        Object executeCommand(String method,String params) throws Exception;
+        void registerCallback(Object callback) throws RemoteException;void unregisterCallback(Object callback) throws RemoteException;
+        class Stub {static IHfxEngine asInterface(IBinder b){return (IHfxEngine)b;}}
+    }
+    static class Engine implements IHfxEngine,IBinder {
+        int lists,mkdirs,commands,transfers,bookmarks;Exception failure;
+        public Object listFilesJson(String s,String p) throws Exception {lists++;if(failure!=null)throw failure;return null;}
+        public Object mkdir(String s,String p,String c) throws Exception {mkdirs++;if(failure!=null)throw failure;return null;}
+        public Object executeCommand(String m,String p) throws Exception {commands++;if(failure!=null)throw failure;return null;}
+        public void registerCallback(Object o){}public void unregisterCallback(Object o){}
+    }
+    interface IHfxEngineCallback {}
+    static class EngineUiCallback implements IHfxEngineCallback {EngineUiCallback(ActivityTaskOwner o,long b,BiConsumer<String,String> c){}}
+    static class UiTaskDiagnostics {static void failure(String o,Throwable e){} }
+    static class InlineWorkers extends AbstractExecutorService {
+        boolean closed;public void execute(Runnable r){if(closed)throw new RejectedExecutionException();r.run();}public void shutdown(){closed=true;}
+        public List<Runnable> shutdownNow(){closed=true;return Collections.emptyList();}public boolean isShutdown(){return closed;}
+        public boolean isTerminated(){return closed;}public boolean awaitTermination(long t,TimeUnit u){return closed;}
+    }
+    static class Handler {final Queue<Runnable> queue=new ConcurrentLinkedQueue<>();boolean post(Runnable r){queue.add(r);return true;}void removeCallbacksAndMessages(Object o){queue.clear();}void drain(){for(Runnable r;(r=queue.poll())!=null;)r.run();}}
+    static class ListFilesTask {interface CallBack {void onResult(List<RemoteFile> f);void onError(Throwable e);}}
+    static class ProgressDialog extends AlertDialog {
+        static final int STYLE_HORIZONTAL=1;ProgressDialog(Context c){super(new Builder(c));}
+        void setCancelable(boolean b){}void setProgress(int n){}void setTitle(String s){}void setMessage(String s){}void setProgressStyle(int n){}void setMax(int n){}void show(){}
+    }
+    static class DeleteFilesTask {
+        static int starts;interface EventHandler {void onDeleting(int i,String f);void onFailed(int i,String f);void onSuccess();void onComplete();}
+        DeleteFilesTask(EventHandler h,FileSelectAdapter a,List<String> f){}void execute(){starts++;}
+    }
+    static class FileSelectAdapter {
+        final Activity context;final Handler taskHandler=new Handler();ActivityTaskOwner tasks=new ActivityTaskOwner(new InlineWorkers(),taskHandler::post);
+        IHfxEngine engine;int fileSystem;boolean isLoading;View loadingView=new View();RecyclerView recyclerView=new RecyclerView();
+        LinearLayoutManager linearLayoutManager;List<RemoteFile> files=new ArrayList<>();LinkedList<DirPosition> positions=new LinkedList<>();ProgressDialog deletionProgress;
+        LayoutInflater layoutInflater;View.OnTouchListener onTouchListener;Toolbar fileSelectToolbar;HashSet<RemoteFile> selectedItems=new HashSet<>();
+        final List<AlertDialog> dialogs=new ArrayList<>();int cancels;OnConfirmFileSelectionListener listener;
+        FileSelectAdapter(Activity c,IHfxEngine e){context=c;engine=e;loadingView.visibility=View.GONE;linearLayoutManager=new LinearLayoutManager(c);positions.add(new DirPosition(new Directory("/old",0),0));}
+        static class DirPosition {Directory dir;int position;DirPosition(Directory d,int p){dir=d;position=p;}}
+        interface OnConfirmFileSelectionListener {void onConfirmFileSelection(List<RemoteFile> f,Directory d);}
+        void setOnToTransferListener(OnConfirmFileSelectionListener l){listener=l;}void cancelSelect(){cancels++;}void notifyDataSetChanged(){}
+        protected String side(){return "local";}protected String getDefaultDir(){return "/";}protected void handleListException(Throwable e){}public void mkdir(String p,String c){}void selectAll(){}
+        __FILES__
+    }
+    static class LocalFileSelectAdapter extends FileSelectAdapter {
+        LocalFileSelectAdapter(Activity c,View v,RecyclerView r,LinearLayoutManager l,Toolbar t,OnTouchListener o,IHfxEngine e,String s){super(c,e);}
+        @Override public void mkdir(String p,String c){try{engine.mkdir("local",p,c);}catch(Exception e){throw new AssertionError(e);}}
+    }
+    static class RemoteFileSelectAdapter extends FileSelectAdapter {
+        RemoteFileSelectAdapter(Activity c,View v,RecyclerView r,LinearLayoutManager l,Toolbar t,OnTouchListener o,IHfxEngine e,int f,String s){super(c,e);}
+        protected String side(){return "remote";}
+        __REMOTE__
+    }
+    static class TransferActivity extends Activity {
+        final Activity context=this;final Handler mainHandler=new Handler();final ActivityTaskOwner tasks=new ActivityTaskOwner(new InlineWorkers(),mainHandler::post);
+        IHfxEngine engine;IHfxEngineCallback engineCallback;boolean engineBound=true,isLeftFocus=true;FileSelectAdapter leftRVAdapter,rightRVAdapter;
+        String savedLeftDir,savedRightDir;final RecyclerView leftList=new RecyclerView(),rightList=new RecyclerView();final Toolbar leftSelectToolbar=new Toolbar(),rightSelectToolbar=new Toolbar();
+        final List<AlertDialog> panelDialogs=new ArrayList<>();
+        void initializeFromSnapshot(){setupPanels(engine,new IpcDtos.EngineSnapshot());}void handleEngineEvent(String n,String p){}
+        Object createListAnimation(){return null;}String resolveInitialRemoteDir(IpcDtos.EngineSnapshot s,String p){return p;}void dismissTransferDialogQuietly(){}
+        void addBookmark(boolean remote,String path){((Engine)engine).bookmarks++;}
+        void startEngineTransfer(String d,List<RemoteFile> f,Directory s,Directory t){((Engine)engine).transfers++;}
+        __PAGE__
+    }
+    __BOOKMARKS__
+
+    static int checks,failures;
+    static void require(boolean good,String message){checks++;if(!good)throw new AssertionError(message);}
+    static void scenario(String name,Runnable action){
+        AlertDialog.all.clear();Toast.shown=0;
+        try{action.run();}catch(Throwable e){failures++;System.out.println("FAIL "+name+": "+e);}
+    }
+    static AlertDialog last(){return AlertDialog.all.get(AlertDialog.all.size()-1);}
+    static TransferActivity page(){TransferActivity p=new TransferActivity();p.onServiceConnected(null,new Engine());return p;}
+    static void transition(TransferActivity p,int mode){
+        if(mode==0)p.onServiceDisconnected(null);
+        if(mode==1){p.onServiceDisconnected(null);p.onServiceConnected(null,new Engine());}
+        if(mode==2)p.onServiceConnected(null,new Engine());
+        if(mode==3)p.onDestroy();
+        if(mode==4)p.onBindingDied(null);
+        if(mode==5)p.onNullBinding(null);
+    }
+    static void dialogTests(){
+        for(boolean left:new boolean[]{true,false})for(int mode=0;mode<6;mode++)for(int id:new int[]{R.id.mkdir,R.id.jump,R.id.add_bookmark}){
+            final boolean side=left;final int state=mode,menu=id;
+            scenario("late menu "+menu+" transition "+state+" left "+side,()->{
+                TransferActivity p=page();p.isLeftFocus=side;Engine old=(Engine)p.engine;
+                try{p.onOptionsItemSelected(new MenuItem(menu));AlertDialog d=last();if(d.builder.view!=null)((EditText)d.builder.view.child).setText("valid");
+                    transition(p,state);Engine fresh=(Engine)p.engine;d.lateConfirm();p.mainHandler.drain();
+                    require(old.mkdirs+old.bookmarks+old.lists==0,"old connection invoked");
+                    require(fresh==null||fresh.mkdirs+fresh.bookmarks+fresh.lists==0,"replacement connection invoked");
+                    require(!d.showing,"stale dialog still visible");
+                }finally{p.onDestroy();}
+            });
+        }
+        for(boolean left:new boolean[]{true,false})for(int mode=0;mode<6;mode++){
+            final boolean side=left;final int state=mode;
+            scenario("late transfer "+state+" left "+side,()->{
+                TransferActivity p=page();p.isLeftFocus=side;Engine old=(Engine)p.engine;FileSelectAdapter a=side?p.leftRVAdapter:p.rightRVAdapter;
+                try{a.listener.onConfirmFileSelection(Collections.emptyList(),a.getCurrentDirectory());AlertDialog d=last();int count=AlertDialog.all.size();transition(p,state);Engine fresh=(Engine)p.engine;
+                    d.lateConfirm();a.listener.onConfirmFileSelection(Collections.emptyList(),a.getCurrentDirectory());p.mainHandler.drain();
+                    require(old.transfers==0&&(fresh==null||fresh.transfers==0),"stale transfer invoked");require(a.cancels==0,"stale selection changed");require(!d.showing,"stale confirmation visible");
+                    require(AlertDialog.all.size()==count,"stale transfer listener opened a new dialog");
+                }finally{p.onDestroy();}
+            });
+            scenario("late bookmark/nested "+state+" left "+side,()->{
+                TransferActivity p=page();p.isLeftFocus=side;Engine old=(Engine)p.engine;
+                try{p.onOptionsItemSelected(new MenuItem(R.id.bookmark_list));AlertDialog list=last();RecyclerView r=(RecyclerView)list.builder.view.child;BookmarkAdapter a=(BookmarkAdapter)r.adapter;
+                    View row=new View();row.child=new TextView();BookmarkAdapter.MyViewHolder h=new BookmarkAdapter.MyViewHolder(row);a.onBindViewHolder(h,0);
+                    row.longClick.onLongClick(row);AlertDialog nested=last();int count=AlertDialog.all.size(),before=old.commands;transition(p,state);Engine fresh=(Engine)p.engine;
+                    row.click.onClick(row);row.longClick.onLongClick(row);nested.lateConfirm();p.mainHandler.drain();
+                    require(old.commands==before&&(fresh==null||fresh.commands==0),"stale bookmark command invoked");
+                    require(!list.showing&&!nested.showing,"stale bookmark dialog visible");
+                    require(AlertDialog.all.size()==count,"stale bookmark opened a new nested dialog");
+                }finally{p.onDestroy();}
+            });
+        }
+        for(boolean left:new boolean[]{true,false}){final boolean side=left;
+            scenario("fresh controls "+side,()->{
+                TransferActivity p=page();p.isLeftFocus=side;Engine e=(Engine)p.engine;
+                try{for(int id:new int[]{R.id.mkdir,R.id.jump,R.id.add_bookmark}){p.onOptionsItemSelected(new MenuItem(id));AlertDialog d=last();if(d.builder.view!=null)((EditText)d.builder.view.child).setText("valid");d.lateConfirm();(side?p.leftRVAdapter:p.rightRVAdapter).taskHandler.drain();p.mainHandler.drain();}
+                    FileSelectAdapter a=side?p.leftRVAdapter:p.rightRVAdapter;a.listener.onConfirmFileSelection(Collections.emptyList(),a.getCurrentDirectory());last().lateConfirm();
+                    require(e.mkdirs==1&&e.bookmarks==1&&e.transfers==1&&e.lists>=1,"fresh controls failed");
+                    p.onOptionsItemSelected(new MenuItem(R.id.bookmark_list));RecyclerView r=(RecyclerView)last().builder.view.child;BookmarkAdapter b=(BookmarkAdapter)r.adapter;View row=new View();row.child=new TextView();BookmarkAdapter.MyViewHolder h=new BookmarkAdapter.MyViewHolder(row);b.onBindViewHolder(h,0);row.longClick.onLongClick(row);last().lateConfirm();require(e.commands==2,"fresh bookmark removal failed");
+                }finally{p.onDestroy();}
+            });
+        }
+    }
+    static void until(BooleanSupplier ready) {long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);while(!ready.getAsBoolean()&&System.nanoTime()<end)Thread.onSpinWait();require(ready.getAsBoolean(),"host timeout");}
+    static void adapterTests(){
+        for(int op=0;op<5;op++){final int operation=op;scenario("saturation/retry "+op,()->{
+            Activity page=new Activity();Engine e=new Engine();RemoteFileSelectAdapter a=new RemoteFileSelectAdapter(page,null,null,null,null,null,e,0,null);
+            if(operation==4)a.positions.add(new FileSelectAdapter.DirPosition(new Directory("/child",0),0));
+            a.tasks.close();ThreadPoolExecutor pool=new ThreadPoolExecutor(0,4,0,TimeUnit.MILLISECONDS,new SynchronousQueue<>());
+            a.tasks=new ActivityTaskOwner(pool,a.taskHandler::post);CountDownLatch entered=new CountDownLatch(4),release=new CountDownLatch(1);
+            try{for(int i=0;i<4;i++)a.tasks.submit(a.tasks.epoch(),()->{entered.countDown();release.await();return true;},v->{},x->{});
+                try{require(entered.await(3,TimeUnit.SECONDS),"pool did not saturate");}catch(InterruptedException ex){throw new AssertionError(ex);}
+                String before=a.getCurrentDir();navigate(a,operation);a.taskHandler.drain();
+                require(AlertDialog.all.isEmpty()&&!page.finishing,"local rejection reported disconnect");require(Toast.shown==1,"local rejection lost user feedback");
+                require(!a.isLoading&&a.loadingView.visibility!=View.VISIBLE&&a.recyclerView.visibility==View.VISIBLE,"rejection left loading UI stuck");
+                require(a.getCurrentDir().equals(before),"rejection changed directory");
+                release.countDown();until(()->pool.getActiveCount()==0);a.taskHandler.drain();
+                navigate(a,operation);until(()->!a.taskHandler.queue.isEmpty());a.taskHandler.drain();
+                until(()->pool.getActiveCount()==0);a.taskHandler.drain();require(e.mkdirs==(operation==0?1:0)&&e.lists>=1&&!page.finishing,"retry failed");
+            }finally{release.countDown();a.dispose();try{require(a.tasks.awaitTermination(3500),"worker leak");}catch(InterruptedException ex){throw new AssertionError(ex);}}
+        });}
+        for(boolean mkdir:new boolean[]{true,false})scenario("real disconnect "+mkdir,()->{
+            Activity page=new Activity();Engine e=new Engine();e.failure=new RemoteException();RemoteFileSelectAdapter a=new RemoteFileSelectAdapter(page,null,null,null,null,null,e,0,null);
+            try{if(mkdir)a.mkdir("/","child");else a.refresh();a.taskHandler.drain();require(AlertDialog.all.size()==1&&!last().builder.cancelable,"disconnect dialog lost");last().lateConfirm();require(page.finishing,"disconnect confirmation no longer finishes");require(!a.isLoading,"disconnect left loading");}
+            finally{a.dispose();}
+        });
+        for(boolean mkdir:new boolean[]{true,false})scenario("disposed disconnect dialog "+mkdir,()->{
+            Activity page=new Activity();Engine e=new Engine();e.failure=new RemoteException();RemoteFileSelectAdapter a=new RemoteFileSelectAdapter(page,null,null,null,null,null,e,0,null);
+            if(mkdir)a.mkdir("/","child");else a.refresh();a.taskHandler.drain();AlertDialog d=last();a.dispose();d.lateConfirm();require(!page.finishing&&!d.showing,"old disconnect confirmation finished healthy replacement");
+        });
+        for(boolean mkdir:new boolean[]{true,false})scenario("active interruption "+mkdir,()->{
+            Activity page=new Activity();Engine e=new Engine();e.failure=new InterruptedException();RemoteFileSelectAdapter a=new RemoteFileSelectAdapter(page,null,null,null,null,null,e,0,null);
+            try{if(mkdir)a.mkdir("/","child");else a.refresh();a.taskHandler.drain();require(AlertDialog.all.isEmpty()&&!page.finishing&&Toast.shown==1&&!a.isLoading,"local interruption reported disconnect");}finally{a.dispose();}
+        });
+        for(boolean late:new boolean[]{true,false})scenario("actual delete confirmation late="+late,()->{
+            DeleteFilesTask.starts=0;Activity page=new Activity();Toolbar toolbar=new Toolbar();FileSelectAdapter a=new FileSelectAdapter(page,new View(),new RecyclerView(),new LinearLayoutManager(page),toolbar,null,new Engine(),0,"/");
+            try{a.taskHandler.drain();a.selectedItems.add(new RemoteFile("file","",0,0,false));MenuItem item=toolbar.getMenu().findItem(R.id.delete);item.listener.click(item);AlertDialog d=last();
+                if(late)a.dispose();d.lateConfirm();require(DeleteFilesTask.starts==(late?0:1),"delete confirmation ownership changed");if(late)require(!d.showing,"stale delete dialog visible");
+            }finally{a.dispose();}
+        });
+    }
+    static void navigate(RemoteFileSelectAdapter a,int op){if(op==0)a.mkdir("/","child");if(op==1)a.refresh();if(op==2)a.jump("/next");if(op==3)a.cd("/next");if(op==4)a.back();}
+    public static void main(String[] args){dialogTests();adapterTests();System.out.println("Checks="+checks+", failed scenarios="+failures);if(failures!=0)throw new AssertionError("PR5 UI regressions: "+failures);}
+}

@@ -14,6 +14,8 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import top.weixiansen574.hybridfilexfer.EngineIpcHelper;
 import top.weixiansen574.hybridfilexfer.R;
@@ -32,24 +34,30 @@ public class BookmarkAdapter extends RecyclerView.Adapter<BookmarkAdapter.MyView
     protected final FileSelectAdapter adapter;
     protected final IHfxEngine engine;
     protected final boolean isRemote;
+    private final BooleanSupplier isCurrentBinding;
+    private final Consumer<AlertDialog> ownDialog;
     protected final List<IpcV2Dtos.QuickPath> quickPaths = new ArrayList<>();
 
     public BookmarkAdapter(Context context,
                            DialogInterface dialog,
                            FileSelectAdapter adapter,
                            IHfxEngine engine,
-                           boolean isRemote) {
+                           boolean isRemote,
+                           BooleanSupplier isCurrentBinding,
+                           Consumer<AlertDialog> ownDialog) {
         this.context = context;
         this.dialog = dialog;
         this.adapter = adapter;
         this.engine = engine;
         this.isRemote = isRemote;
+        this.isCurrentBinding = isCurrentBinding;
+        this.ownDialog = ownDialog;
         loadQuickPaths();
     }
 
     private void loadQuickPaths() {
         quickPaths.clear();
-        if (engine == null) {
+        if (engine == null || !isCurrentBinding.getAsBoolean()) {
             return;
         }
         try {
@@ -80,16 +88,19 @@ public class BookmarkAdapter extends RecyclerView.Adapter<BookmarkAdapter.MyView
         final IpcV2Dtos.QuickPath item = quickPaths.get(position);
         holder.fileName.setText(item.path);
         holder.itemView.setOnClickListener(v -> {
+            if (!isCurrentBinding.getAsBoolean()) return;
             adapter.jump(item.path);
             dialog.dismiss();
         });
         if ("FAVORITE".equals(item.kind)) {
             holder.itemView.setOnLongClickListener(v -> {
-                new AlertDialog.Builder(context)
+                if (!isCurrentBinding.getAsBoolean()) return true;
+                ownDialog.accept(new AlertDialog.Builder(context)
                         .setTitle(R.string.confirm_delete)
                         .setMessage(context.getString(R.string.delete_the_bookmark, item.path))
                         .setNegativeButton(R.string.cancel, null)
                         .setPositiveButton(R.string.ok, (d, which) -> {
+                            if (!isCurrentBinding.getAsBoolean()) return;
                             if (onDelete(item)) {
                                 Toast.makeText(context, R.string.deleted_successfully, Toast.LENGTH_SHORT).show();
                                 int idx = holder.getAdapterPosition();
@@ -101,7 +112,7 @@ public class BookmarkAdapter extends RecyclerView.Adapter<BookmarkAdapter.MyView
                                 Toast.makeText(context, R.string.deletion_failed, Toast.LENGTH_SHORT).show();
                             }
                         })
-                        .show();
+                        .show());
                 return true;
             });
         } else {
@@ -115,7 +126,7 @@ public class BookmarkAdapter extends RecyclerView.Adapter<BookmarkAdapter.MyView
     }
 
     private boolean onDelete(IpcV2Dtos.QuickPath item) {
-        if (engine == null || item == null || item.id == null) {
+        if (engine == null || item == null || item.id == null || !isCurrentBinding.getAsBoolean()) {
             return false;
         }
         try {
