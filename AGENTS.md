@@ -2,6 +2,14 @@
 
 All AI agents and automated tools operating in this repository MUST obey the following hard engineering, release, Git, and architectural constraints. Any request that contradicts these rules requires explicit human sign-off and a documented exception.
 
+## Current PR-0 transition (2026-12-21, explicitly approved)
+
+Stage 1 freeze is lifted; only PR-0 gate/rule changes are authorized now. PR-1 lifecycle fixes, PR-2/3/4 migrations, PR-5 compatibility cleanup and PR-6+ decoupling have not started. Preserve existing dirty tests and old evidence. P0-06 is closed at 41/44 evidence coverage; auth response, same-socket real pre-rail boolean and Android production consumption move to integration regression after the corresponding fixes merge. This is not a product correctness pass.
+
+Use `python -B scripts/hfx_gate.py --mode full` (or the workspace `hfx_verify.py --profile lightweight --repo <this tree> --mode full`). It runs real builds, unit tests, Android Lint and deterministic static gates; every failure remains nonzero. Read-only review may classify existing failures, never convert them into a green product gate. Commit plus reproducible CLI and a one-screen handoff replace new evidence packages, manual hash lists and receipts. No devices, cloud CI execution, push, PR, merge or release are authorized by PR-0.
+
+`scripts/gate-policy.properties` locks the current min24/target34/compile36 and core Java 8. The approved target is min34/target35/compile37 (PR-2), Java 17 (PR-3), then pure in-memory protocol plus platform transport SPI (PR-4). Each requires its own authorization and policy/build change; no early version change or permanent major-52 assumption. Security, module layering, bounded lifecycle and single-window limits remain effective. Workspace charter: `../../v5_planning/charter/PR0_GATE_TRANSITION.md`.
+
 ## 1. Release & Binary Publishing Hard Red Lines
 - **NEVER run `gh release create`, `gh release upload`, `gh release edit`, or manually upload locally built APKs, JARs, EXEs, or ZIPs to GitHub Releases.**
 - **NEVER bypass cloud clean-room CI verification to cut a release.**
@@ -24,7 +32,7 @@ All AI agents and automated tools operating in this repository MUST obey the fol
 
 ## 3. Module Decoupling & Architectural Invariants
 - Preserve strict unidirectional module dependencies:
-  - `:core` → zero project dependencies; strictly Java 8 bytecode (major 52); zero `android.*`, `java.awt.*`, `javax.swing.*`, or `PrintStream`.
+  - `:core` → zero project dependencies; bytecode matches the approved phase policy (currently Java 8, major = release + 44); zero `android.*`, `java.awt.*`, `javax.swing.*`, or `PrintStream`. `java.time` remains forbidden under the current Java 8 policy; Java 17 activates only in PR-3.
   - `:pc-engine` → depends only on `:core`; zero `android.*`, `java.awt.*`, `javax.swing.*`, or business `PrintStream`.
   - `:pc-shell` → thin CLI wrapper over `:pc-engine`.
   - `:android` (`engine/` package) → depends only on `:core`; zero `Activity`/`View`/`Widget`/`Toast`/`RecyclerView`/`PrintStream`; permanent ban on static `HFXServer.instance`.

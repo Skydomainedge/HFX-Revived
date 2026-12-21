@@ -55,6 +55,8 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/check_format_and_governance.py
           python3 scripts/verify_m0a_licenses.py
+          python3 -B scripts/hfx_gate.py --check-config
+          python3 -B -m unittest discover -s scripts/tests
           python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       - name: Setup Java 21
@@ -92,11 +94,13 @@ jobs:
             chmod +x ./gradlew
             case "${MODULE}" in
               full)
-                ./gradlew clean :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar :android:testDebugUnitTest :android:assembleDebug --no-daemon
+                ./gradlew clean :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar :android:testDebugUnitTest :android:assembleDebug :android:lintDebug --no-daemon
+                python3 -B scripts/hfx_gate.py --check-bytecode
                 python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
                 ;;
               core)
                 ./gradlew :core:test --no-daemon
+                python3 -B scripts/hfx_gate.py --check-bytecode
                 ;;
               pc-engine)
                 ./gradlew :pc-engine:test :pc-engine:shadowJar --no-daemon
@@ -105,7 +109,7 @@ jobs:
                 ./gradlew :pc-shell:test :pc-shell:shadowJar --no-daemon
                 ;;
               android)
-                ./gradlew :android:testDebugUnitTest :android:assembleDebug --no-daemon
+                ./gradlew :android:testDebugUnitTest :android:assembleDebug :android:lintDebug --no-daemon
                 python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
                 ;;
               *)

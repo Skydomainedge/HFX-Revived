@@ -12,6 +12,8 @@ import re
 import sys
 from pathlib import Path
 
+from hfx_gate import policy
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SHIZUKU_DIR = REPO_ROOT / "third_party" / "shizuku-api"
 
@@ -72,8 +74,9 @@ def main() -> int:
             errors.append("gradle/libs.versions.toml must pin libsu = 6.0.0")
         if 'slf4j = "2.0.7"' not in toml_txt:
             errors.append("gradle/libs.versions.toml must pin slf4j = 2.0.7")
-        if 'targetSdk = "34"' not in toml_txt:
-            errors.append("gradle/libs.versions.toml must lock targetSdk = 34 in M-0a")
+        expected_target = policy(REPO_ROOT)["android.targetSdk"]
+        if not re.search(rf'(?m)^targetSdk\s*=\s*"{expected_target}"\s*$', toml_txt):
+            errors.append(f"gradle/libs.versions.toml targetSdk must match approved policy {expected_target}")
         if "dev.rikka.shizuku" in toml_txt:
             errors.append("Legacy dev.rikka.shizuku Maven dependency still present in libs.versions.toml")
 

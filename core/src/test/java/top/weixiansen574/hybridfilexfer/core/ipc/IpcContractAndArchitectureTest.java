@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
 
 import top.weixiansen574.hybridfilexfer.core.HFXService;
 import top.weixiansen574.hybridfilexfer.core.protocol.HmacAuth;
@@ -154,6 +155,11 @@ public class IpcContractAndArchitectureTest {
 
     @Test
     public void testCoreBytecodeIsJava8AndZeroUiOrSystemOutDependencies() throws Exception {
+        Properties policy = new Properties();
+        try (FileInputStream input = new FileInputStream(new File("../scripts/gate-policy.properties"))) {
+            policy.load(input);
+        }
+        int release = Integer.parseInt(policy.getProperty("core.release"));
         URL location = HFXService.class.getProtectionDomain().getCodeSource().getLocation();
         assertNotNull(location);
         File classesRoot = new File(location.toURI());
@@ -169,8 +175,8 @@ public class IpcContractAndArchitectureTest {
                 assertEquals("Invalid class magic: " + cf, 0xCAFEBABE, magic);
                 dis.readUnsignedShort(); // minor
                 int major = dis.readUnsignedShort();
-                assertEquals(":core class must target Java 8 (major 52) for Android API 24+: " + cf.getName(),
-                        52, major);
+                assertEquals(":core class must match approved release policy: " + cf.getName(),
+                        release + 44, major);
             }
 
             byte[] raw = java.nio.file.Files.readAllBytes(cf.toPath());
@@ -183,8 +189,10 @@ public class IpcContractAndArchitectureTest {
                     content.contains("Ljava/awt/"));
             assertFalse(":core must NOT use System.out / PrintStream: " + cf.getName(),
                     content.contains("Ljava/io/PrintStream;"));
-            assertFalse(":core must NOT reference java.time.* (Android API 24 compatibility): " + cf.getName(),
-                    content.contains("Ljava/time/"));
+            if (release <= 8) {
+                assertFalse(":core must NOT reference java.time.* under Java 8 policy: " + cf.getName(),
+                        content.contains("Ljava/time/"));
+            }
         }
     }
 

@@ -1,0 +1,98 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import hfx_gate as gate
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.repo = Path(self.temporary.name).resolve()
+        for folder in ("scripts", "core", "gradle"):
+            (self.repo / folder).mkdir()
+        (self.repo / "scripts/gate-policy.properties").write_text(
+            "core.release=8\nandroid.minSdk=24\nandroid.targetSdk=34\nandroid.compileSdk=36\n", encoding="utf-8")
+        (self.repo / "core/build.gradle.kts").write_text(
+            "sourceCompatibility = JavaVersion.VERSION_1_8\n"
+            "targetCompatibility = JavaVersion.VERSION_1_8\noptions.release.set(8)\n", encoding="utf-8")
+        (self.repo / "gradle/libs.versions.toml").write_text(
+            'minSdk = "24"\ntargetSdk = "34"\ncompileSdk = "36"\n', encoding="utf-8")
+
+    def test_current_policy_rejects_unapproved_java_and_sdk_changes(self):
+        values = gate.policy(self.repo)
+        self.assertEqual(gate.config_errors(self.repo, values), [])
+        (self.repo / "core/build.gradle.kts").write_text("options.release.set(17)\n", encoding="utf-8")
+        (self.repo / "gradle/libs.versions.toml").write_text('targetSdk = "35"\n', encoding="utf-8")
+        self.assertEqual(len(gate.config_errors(self.repo, values)), 6)
+
+    def test_approved_policy_migration_keeps_bytecode_and_platform_guards(self):
+        folder = self.repo / "core/build/classes/java/main"
+        folder.mkdir(parents=True)
+        path = folder / "Example.class"
+        path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 52))
+        self.assertEqual(gate.bytecode_errors(self.repo, 8), [])
+        self.assertTrue(gate.bytecode_errors(self.repo, 17))
+        path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 61) + b"java/time/Instant")
+        self.assertEqual(gate.bytecode_errors(self.repo, 17), [])
+        for token in (b"android/app/Service", b"java/io/PrintStream", b"javax/swing/JFrame", b"java/awt/Frame"):
+            path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 61) + token)
+            self.assertTrue(gate.bytecode_errors(self.repo, 17))
+
+    def test_task_missing_skipped_and_failed_do_not_pass(self):
+        tasks = [":core:test", ":android:lintDebug", ":android:assembleDebug", ":pc-shell:test"]
+        states = gate.task_states("> Task :core:test UP-TO-DATE\n> Task :android:lintDebug FAILED\n"
+                                  "> Task :android:assembleDebug SKIPPED\n", tasks)
+        self.assertEqual(list(states.values()), ["passed", "failed", "skipped", "unavailable"])
+
+    def test_stale_junit_cannot_hide_nonzero_gradle_exit(self):
+        def fake_run(command, repo, log):
+            if "--continue" in command:
+                return 1, "BUILD FAILED\n"
+            return 0, ""
+        output = io.StringIO()
+        with patch.object(gate, "ROOT", self.repo), patch.object(gate, "run", side_effect=fake_run), \
+                patch.object(gate, "junit_totals") as junit, contextlib.redirect_stdout(output):
+            self.assertEqual(gate.main(["--repo", str(self.repo)]), 1)
+        junit.assert_not_called()
+        self.assertFalse(json.loads(output.getvalue())["gates"]["gradle"]["ok"])
+
+    def test_static_failure_preserves_exit_and_continues_independent_commands(self):
+        calls = []
+        def fake_run(command, repo, log):
+            calls.append(log.name)
+            return (1 if log.name == "governance.log" else 0), ""
+        with patch.object(gate, "ROOT", self.repo), patch.object(gate, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.main(["--repo", str(self.repo), "--mode", "static-only"]), 1)
+        self.assertEqual(calls, ["governance.log", "licenses.log", "gate_tests.log"])
+
+    def test_missing_or_zero_junit_fails_and_totals_include_failures(self):
+        with self.assertRaises(ValueError):
+            gate.junit_totals(self.repo, "core")
+        folder = self.repo / gate.TEST_ROOTS["core"]
+        folder.mkdir(parents=True)
+        path = folder / "TEST-example.xml"
+        path.write_text('<testsuite tests="1" skipped="1"/>', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            gate.junit_totals(self.repo, "core")
+        path.write_text('<testsuite tests="2" failures="1"/>', encoding="utf-8")
+        self.assertEqual(gate.junit_totals(self.repo, "core")["failures"], 1)
+
+    def test_timeout_is_red(self):
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["gradle"], 1800)):
+            code, _ = gate.run(["gradle"], self.repo, self.repo / "timeout.log")
+        self.assertEqual(code, 124)
+
+
+if __name__ == "__main__":
+    unittest.main()
