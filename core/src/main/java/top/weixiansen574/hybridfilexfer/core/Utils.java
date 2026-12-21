@@ -8,11 +8,23 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile;
 
 public final class Utils {
     public static final String ILLEGAL_CHARACTERS = "<>:\"/\\|?*";
+    private static final ThreadLocal<DateTimeFormat> DATE_TIME_FORMAT = new ThreadLocal<>();
+
+    private static final class DateTimeFormat {
+        final Locale locale;
+        final SimpleDateFormat formatter;
+
+        DateTimeFormat(Locale locale) {
+            this.locale = locale;
+            this.formatter = new SimpleDateFormat("yy-MM-dd HH:mm", locale);
+        }
+    }
 
     private Utils() {
     }
@@ -43,7 +55,15 @@ public final class Utils {
     }
 
     public static String formatDateTime(long milliseconds) {
-        return new SimpleDateFormat("yy-MM-dd HH:mm", Locale.getDefault()).format(new Date(milliseconds));
+        Locale locale = Locale.getDefault();
+        DateTimeFormat cached = DATE_TIME_FORMAT.get();
+        if (cached == null || !cached.locale.equals(locale)) {
+            cached = new DateTimeFormat(locale);
+            DATE_TIME_FORMAT.set(cached);
+        }
+        // Preserve the legacy calendar and observe settings changes on every call.
+        cached.formatter.setTimeZone(TimeZone.getDefault());
+        return cached.formatter.format(new Date(milliseconds));
     }
 
     public static String formatTime(long milliseconds) {
