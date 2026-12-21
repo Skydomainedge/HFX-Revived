@@ -2,6 +2,7 @@ package top.weixiansen574.hybridfilexfer.engine;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -13,6 +14,11 @@ final class ForegroundServiceLifetime {
     private volatile boolean stopping;
     private int latestStartId;
     private final CountDownLatch finished = new CountDownLatch(1);
+    private final String ownerTag = "hfx-engine-" + UUID.randomUUID();
+
+    String ownerTag() {
+        return ownerTag;
+    }
 
     synchronized boolean onStart(int startId) {
         if (stopping) return false;

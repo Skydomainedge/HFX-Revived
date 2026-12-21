@@ -44,6 +44,7 @@ import rikka.shizuku.Shizuku;
 import top.weixiansen574.hybridfilexfer.Config;
 import top.weixiansen574.hybridfilexfer.ConfigDB;
 import top.weixiansen574.hybridfilexfer.IOService;
+import top.weixiansen574.hybridfilexfer.IOServiceImpl;
 import top.weixiansen574.hybridfilexfer.R;
 import top.weixiansen574.hybridfilexfer.aidl.IHfxEngine;
 import top.weixiansen574.hybridfilexfer.aidl.IHfxEngineCallback;
@@ -92,6 +93,7 @@ public class HfxEngineService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Set<LocalSocket> bridgeClients = ConcurrentHashMap.newKeySet();
     private CountDownLatch pendingIoBind;
+    private Shizuku.UserServiceArgs ownedIoServiceArgs;
 
     private HfxEngineController controller;
     private NsdAdvertiser nsdAdvertiser;
@@ -186,6 +188,11 @@ public class HfxEngineService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // Shizuku caches connections by tag, and unbind clears every connection for that tag.
+        // A per-instance tag makes delayed teardown unable to remove a replacement's service.
+        ownedIoServiceArgs = new Shizuku.UserServiceArgs(new ComponentName(this, IOServiceImpl.class))
+                .tag(lifetime.ownerTag()).daemon(false).processNameSuffix("HfxEngineIOService")
+                .debuggable(false).version(1);
         ensureNotificationChannel();
         Config appConfig = Config.getInstance(this);
         final ConfigDB configDb = ConfigDB.getInstance(this);
@@ -771,7 +778,7 @@ public class HfxEngineService extends Service {
             unbindActiveIoService();
 
             if (useShizuku) {
-                Shizuku.bindUserService(IOService.getUserServiceArgs(this), conn);
+                Shizuku.bindUserService(ownedIoServiceArgs, conn);
             } else {
                 Intent intent = new Intent(this, IOService.class);
                 boolean bound = bindService(intent, conn, Service.BIND_AUTO_CREATE);
@@ -817,9 +824,8 @@ public class HfxEngineService extends Service {
             if (conn != null) {
                 try {
                     if (isShizuku) {
-                        // Detach only our connection: removing the shared user service can kill
-                        // a replacement Service instance that has already bound to it.
-                        Shizuku.unbindUserService(IOService.getUserServiceArgs(this), conn, false);
+                        // Only this instance owns this tag, including across delayed cleanup.
+                        Shizuku.unbindUserService(ownedIoServiceArgs, conn, true);
                     } else {
                         unbindService(conn);
                     }

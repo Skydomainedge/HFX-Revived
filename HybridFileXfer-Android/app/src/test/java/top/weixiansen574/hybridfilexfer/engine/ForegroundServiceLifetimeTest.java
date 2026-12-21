@@ -13,11 +13,13 @@ import top.weixiansen574.hybridfilexfer.core.lifecycle.BoundedShutdownCoordinato
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 public class ForegroundServiceLifetimeTest {
     @Test public void timeoutIsTerminalIdempotentAndDoesNotStopANewerLifetime() throws Exception {
         ForegroundServiceLifetime old = new ForegroundServiceLifetime();
+        String oldOwner = old.ownerTag();
         AtomicInteger stops = new AtomicInteger();
         AtomicInteger cleanups = new AtomicInteger();
         assertTrue(old.onStart(11));
@@ -32,6 +34,8 @@ public class ForegroundServiceLifetimeTest {
         assertFalse(old.onTimeout(12, stops::incrementAndGet, Collections.emptyList()));
         assertFalse(old.stop(stops::incrementAndGet, Collections.emptyList())); // onDestroy after onTimeout
         ForegroundServiceLifetime replacement = new ForegroundServiceLifetime();
+        assertNotEquals(old.ownerTag(), replacement.ownerTag());
+        assertEquals(oldOwner, old.ownerTag());
         assertTrue(replacement.onStart(1));
         assertTrue(old.awaitCleanup(1000));
         assertFalse(replacement.isStopping());
