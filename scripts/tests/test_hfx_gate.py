@@ -18,13 +18,18 @@ class GateTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.repo = Path(self.temporary.name).resolve()
-        for folder in ("scripts", "core", "gradle"):
+        for folder in ("scripts", "core", "pc-engine", "pc-shell", "gradle"):
             (self.repo / folder).mkdir()
         (self.repo / "scripts/gate-policy.properties").write_text(
-            "core.release=17\nandroid.minSdk=34\nandroid.targetSdk=34\nandroid.compileSdk=37\n", encoding="utf-8")
+            "core.release=17\npc.release=21\nandroid.minSdk=34\nandroid.targetSdk=34\nandroid.compileSdk=37\n", encoding="utf-8")
         (self.repo / "core/build.gradle.kts").write_text(
             "sourceCompatibility = JavaVersion.VERSION_17\n"
             "targetCompatibility = JavaVersion.VERSION_17\noptions.release.set(17)\n", encoding="utf-8")
+        for module in ("pc-engine", "pc-shell"):
+            (self.repo / module / "build.gradle.kts").write_text(
+                "toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }\n"
+                "sourceCompatibility = JavaVersion.VERSION_21\n"
+                "targetCompatibility = JavaVersion.VERSION_21\noptions.release.set(21)\n", encoding="utf-8")
         (self.repo / "gradle/libs.versions.toml").write_text(
             'minSdk = "34"\ntargetSdk = "34"\ncompileSdk = "37"\n', encoding="utf-8")
 
@@ -58,6 +63,45 @@ class GateTests(unittest.TestCase):
         for token in (b"android/app/Service", b"java/io/PrintStream", b"javax/swing/JFrame", b"java/awt/Frame"):
             path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 61) + token)
             self.assertTrue(gate.bytecode_errors(self.repo, 17))
+
+    def test_pc_requires_jdk21_toolchain_and_release_api_fence(self):
+        for module in ("pc-engine", "pc-shell"):
+            path = self.repo / module / "build.gradle.kts"
+            original = path.read_text(encoding="utf-8")
+            for old, new, error in (
+                ("options.release.set(21)", "", "options.release"),
+                ("options.release.set(21)", "options.release.set(17)", "options.release"),
+                ("languageVersion.set(JavaLanguageVersion.of(21))", "", "toolchain"),
+                ("JavaLanguageVersion.of(21)", "JavaLanguageVersion.of(17)", "toolchain"),
+                ("sourceCompatibility = JavaVersion.VERSION_21",
+                 "sourceCompatibility = JavaVersion.VERSION_17", "sourceCompatibility"),
+                ("targetCompatibility = JavaVersion.VERSION_21",
+                 "targetCompatibility = JavaVersion.VERSION_17", "targetCompatibility"),
+            ):
+                with self.subTest(module=module, error=error, new=new):
+                    path.write_text(original.replace(old, new), encoding="utf-8")
+                    errors = gate.config_errors(self.repo, gate.policy(self.repo))
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(f"{module} {error}", errors[0])
+            path.write_text(original, encoding="utf-8")
+
+    def test_pc_bytecode_cli_rejects_missing_old_newer_and_corrupt_classes(self):
+        for module in ("pc-engine", "pc-shell"):
+            folder = self.repo / module / "build/classes/java/main"
+            folder.mkdir(parents=True)
+            path = folder / "Example.class"
+            for major in (None, 61, 64, 66, 65):
+                with self.subTest(module=module, major=major):
+                    if major is not None:
+                        path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, major))
+                    output = io.StringIO()
+                    with patch.object(gate, "ROOT", self.repo), contextlib.redirect_stdout(output):
+                        self.assertEqual(gate.main(["--repo", str(self.repo), "--check-bytecode",
+                                                   "--modules", module]), 0 if major == 65 else 1)
+                    self.assertEqual(json.loads(output.getvalue())["gates"][f"{module}_bytecode"]["ok"],
+                                     major == 65)
+            path.write_bytes(b"broken")
+            self.assertTrue(gate.bytecode_errors(self.repo, 21, module))
 
     def test_bytecode_cli_is_red_for_missing_old_and_newer_output(self):
         folder = self.repo / "core/build/classes/java/main"

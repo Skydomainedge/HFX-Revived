@@ -100,13 +100,15 @@ jobs:
                 ;;
               core)
                 ./gradlew :core:test --no-daemon
-                python3 -B scripts/hfx_gate.py --check-bytecode
+                python3 -B scripts/hfx_gate.py --check-bytecode --modules core
                 ;;
               pc-engine)
                 ./gradlew :pc-engine:test :pc-engine:shadowJar --no-daemon
+                python3 -B scripts/hfx_gate.py --check-bytecode --modules core,pc-engine
                 ;;
               pc-shell)
                 ./gradlew :pc-shell:test :pc-shell:shadowJar --no-daemon
+                python3 -B scripts/hfx_gate.py --check-bytecode --modules core,pc-engine,pc-shell
                 ;;
               android)
                 ./gradlew :android:testDebugUnitTest :android:assembleDebug :android:lintDebug --no-daemon
@@ -266,6 +268,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
           .\gradlew.bat :pc-engine:shadowJar --no-daemon *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/engine_jar.log" -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/hfx_gate.py --check-bytecode --modules core,pc-engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Test Core, PC Engine & PC Shell on Windows
         id: windows_tests
@@ -274,6 +278,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP/ci-diag" | Out-Null
           .\gradlew.bat :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar --no-daemon *>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/ci-diag/windows_tests.log" -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/hfx_gate.py --check-bytecode --modules core,pc-engine,pc-shell
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build, Format-Check & Self-Verify Win11 Launcher (0-Warn + Style + Toast XML + Job Object)

@@ -8,13 +8,28 @@ plugins {
 }
 
 java {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    }
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
 }
 
 tasks.withType<JavaCompile>().configureEach {
-    options.release.set(17)
+    options.release.set(21)
     options.encoding = "UTF-8"
+    doFirst {
+        check(javaCompiler.get().metadata.languageVersion.asInt() == 21)
+        check(options.release.get() == 21)
+        logger.lifecycle("PC compile: $path JDK=21 release=21 compiler=${javaCompiler.get().executablePath}")
+    }
+}
+
+tasks.withType<Test>().configureEach {
+    doFirst {
+        check(javaLauncher.get().metadata.languageVersion.asInt() == 21)
+        logger.lifecycle("PC test: $path JDK=21 launcher=${javaLauncher.get().executablePath}")
+    }
 }
 
 dependencies {

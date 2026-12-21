@@ -69,6 +69,7 @@ jobs:
           set -euo pipefail
           chmod +x ./gradlew
           ./gradlew clean :core:jar :pc-engine:jar :pc-engine:shadowJar :pc-shell:shadowJar --no-daemon
+          python3 -B scripts/hfx_gate.py --check-bytecode --modules core,pc-engine,pc-shell
 
       - name: Build & Sign Android APK (Signing Policy Enforced)
         id: android_pkg

@@ -35,24 +35,28 @@ def policy(repo: Path) -> dict[str, int]:
             if key in values:
                 raise ValueError(f"Duplicate policy key: {key}")
             values[key] = int(value)
-    if set(values) != {"core.release", "android.minSdk", "android.targetSdk", "android.compileSdk"}:
+    if set(values) != {"core.release", "pc.release", "android.minSdk", "android.targetSdk", "android.compileSdk"}:
         raise ValueError("Incomplete or unknown gate policy")
-    if values["core.release"] < 8 or not 1 <= values["android.minSdk"] <= values["android.targetSdk"] <= values["android.compileSdk"]:
+    if min(values["core.release"], values["pc.release"]) < 8 or not 1 <= values["android.minSdk"] <= values["android.targetSdk"] <= values["android.compileSdk"]:
         raise ValueError("Invalid release or SDK policy")
     return values
 
 
 def config_errors(repo: Path, values: dict[str, int]) -> list[str]:
     errors = []
-    core = (repo / "core/build.gradle.kts").read_text(encoding="utf-8")
-    release = values["core.release"]
-    declarations = re.findall(r"options\.release\.set\((\d+)\)", core)
-    if declarations != [str(release)]:
-        errors.append(f"core options.release must match policy {release}")
-    version = "1_8" if release == 8 else str(release)
-    for name in ("sourceCompatibility", "targetCompatibility"):
-        if not re.search(rf"{name}\s*=\s*JavaVersion\.VERSION_{version}\b", core):
-            errors.append(f"core {name} must match policy {release}")
+    for module in ("core", "pc-engine", "pc-shell"):
+        build = (repo / module / "build.gradle.kts").read_text(encoding="utf-8")
+        release = values["core.release" if module == "core" else "pc.release"]
+        declarations = re.findall(r"options\.release\.set\((\d+)\)", build)
+        if declarations != [str(release)]:
+            errors.append(f"{module} options.release must match policy {release}")
+        version = "1_8" if release == 8 else str(release)
+        for name in ("sourceCompatibility", "targetCompatibility"):
+            if re.findall(rf"{name}\s*=\s*JavaVersion\.VERSION_(\w+)", build) != [version]:
+                errors.append(f"{module} {name} must match policy {release}")
+        if module != "core":
+            if re.findall(r"languageVersion\.set\(JavaLanguageVersion\.of\((\d+)\)\)", build) != [str(release)]:
+                errors.append(f"{module} toolchain must match policy {release}")
     toml = (repo / "gradle/libs.versions.toml").read_text(encoding="utf-8")
     for name in ("minSdk", "targetSdk", "compileSdk"):
         if re.findall(rf'(?m)^{name}\s*=\s*"(\d+)"\s*$', toml) != [str(values[f"android.{name}"])]:
@@ -60,13 +64,14 @@ def config_errors(repo: Path, values: dict[str, int]) -> list[str]:
     return errors
 
 
-def bytecode_errors(repo: Path, release: int) -> list[str]:
-    files = sorted((repo / "core/build/classes/java/main").rglob("*.class"))
+def bytecode_errors(repo: Path, release: int, module: str = "core") -> list[str]:
+    files = sorted((repo / module / "build/classes/java/main").rglob("*.class"))
     if not files:
-        return ["No compiled core classes"]
+        return [f"No compiled {module} classes"]
     errors = []
-    forbidden = [b"android/", b"java/awt/", b"javax/swing/", b"java/io/PrintStream"]
-    if release <= 8:
+    # Preserve core's platform/API fence; PC layering is also checked by its existing architecture tests.
+    forbidden = [b"android/", b"java/awt/", b"javax/swing/", b"java/io/PrintStream"] if module == "core" else []
+    if module == "core" and release <= 8:
         forbidden.append(b"java/time/")
     for path in files:
         raw = path.read_bytes()
@@ -143,8 +148,12 @@ def main(argv: list[str] | None = None) -> int:
         errors = config_errors(repo, values)
         gates["configuration"] = {"ok": not errors, "errors": errors, "policy": values}
         if args.check_bytecode:
-            errors = bytecode_errors(repo, values["core.release"])
-            gates["core_bytecode"] = {"ok": not errors, "errors": errors[:10]}
+            for module in modules:
+                if module == "android":
+                    continue
+                release = values["core.release" if module == "core" else "pc.release"]
+                errors = bytecode_errors(repo, release, module)
+                gates[f"{module}_bytecode"] = {"ok": not errors, "errors": errors[:10]}
         if not (args.check_config or args.check_bytecode):
             logs = repo / "build/pr0"
             logs.mkdir(parents=True, exist_ok=True)
@@ -181,9 +190,12 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     totals = junit_totals(repo, module)
                     gates[f"junit_{module}"] = {"ok": totals["failures"] == totals["errors"] == 0, **totals}
-                if "core" in selected:
-                    errors = bytecode_errors(repo, values["core.release"])
-                    gates["core_bytecode"] = {"ok": not errors, "errors": errors[:10]}
+                for module in selected:
+                    if module == "android":
+                        continue
+                    release = values["core.release" if module == "core" else "pc.release"]
+                    errors = bytecode_errors(repo, release, module)
+                    gates[f"{module}_bytecode"] = {"ok": not errors, "errors": errors[:10]}
             else:
                 result["unverified"] = ["build", "unit tests", "Android Lint"]
     except (OSError, ValueError, ET.ParseError) as error:

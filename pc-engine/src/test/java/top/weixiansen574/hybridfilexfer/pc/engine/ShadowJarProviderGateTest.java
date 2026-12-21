@@ -30,6 +30,7 @@ import java.util.jar.JarFile;
 public class ShadowJarProviderGateTest {
 
     private static final String CORE_PREFIX = "top/weixiansen574/hybridfilexfer/core/";
+    private static final String PC_PREFIX = "top/weixiansen574/hybridfilexfer/pc/";
     private static final String PROVIDER_RESOURCE = "META-INF/services/org.slf4j.spi.SLF4JServiceProvider";
     private static final String EXPECTED_PROVIDER = "org.slf4j.simple.SimpleServiceProvider";
     private static final String EXPECTED_SLF4J_VERSION = "2.0.7";
@@ -56,8 +57,11 @@ public class ShadowJarProviderGateTest {
             policy.load(input);
         }
         int expectedMajor = Integer.parseInt(policy.getProperty("core.release")) + 44;
+        int expectedPcRelease = Integer.parseInt(policy.getProperty("pc.release"));
+        Assert.assertEquals("PC tests must run on the approved JDK", expectedPcRelease, Runtime.version().feature());
         Path shadowJar = locateEngineShadowJar();
         int coreClassCount = 0;
+        int pcClassCount = 0;
         List<String> mismatchedCore = new ArrayList<>();
         List<String> forbiddenRefs = new ArrayList<>();
         boolean foundLegacyBinder = false;
@@ -103,11 +107,17 @@ public class ShadowJarProviderGateTest {
                             || latin1.contains("java/io/PrintStream")) {
                         forbiddenRefs.add(name);
                     }
+                } else if (name.startsWith(PC_PREFIX) && name.endsWith(".class")) {
+                    pcClassCount++;
+                    int major = readClassMajorVersion(readAllBytes(jar.getInputStream(entry)));
+                    Assert.assertEquals("PC class must match approved release: " + name,
+                            expectedPcRelease + 44, major);
                 }
             }
         }
 
         Assert.assertTrue("Expected :core classes inside hfx-engine shadow JAR", coreClassCount >= 80);
+        Assert.assertTrue("Expected PC classes inside hfx-engine shadow JAR", pcClassCount > 0);
         Assert.assertTrue("All :core classes must match approved major " + expectedMajor + ", violations: " + mismatchedCore,
                 mismatchedCore.isEmpty());
         Assert.assertTrue(":core classes must have zero UI/PrintStream references, violations: " + forbiddenRefs,

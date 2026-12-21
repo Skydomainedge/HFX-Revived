@@ -3,7 +3,7 @@
 本目录提供 Windows 环境下可直接**双击运行**的 JAR 快捷启动脚本、无头 IPC 引擎调试脚本，以及一键造数 + **SHA-256 零损坏自动校验工具**。
 
 > **前置条件**：
-> - Windows 10/11 已安装 JDK 17+（推荐 JDK 21）且 `java` 在 `PATH` 中；
+> - Windows 10/11 运行 PC JAR 需要 Java 21+ 且 `java` 在 `PATH` 中；发布 ZIP 不附带 JVM，启动器使用 `PATH` 上的 `java.exe`。源码构建与测试固定使用 JDK 21 工具链；
 > - 若首次运行尚未构建 JAR，各启动脚本会自动提示并一键执行对应 Gradle 构建任务（或在仓库根目录手动运行 `gradlew.bat :pc-shell:shadowJar :pc-engine:shadowJar --no-daemon`）。
 
 ---
