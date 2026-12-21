@@ -96,7 +96,7 @@ jobs:
               full)
                 ./gradlew clean :core:test :pc-engine:test :pc-engine:shadowJar :pc-shell:test :pc-shell:shadowJar :android:testDebugUnitTest :android:assembleDebug :android:lintDebug --no-daemon
                 python3 -B scripts/hfx_gate.py --check-bytecode
-                python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
+                python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 36
                 ;;
               core)
                 ./gradlew :core:test --no-daemon
@@ -112,7 +112,7 @@ jobs:
                 ;;
               android)
                 ./gradlew :android:testDebugUnitTest :android:assembleDebug :android:lintDebug --no-daemon
-                python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 34
+                python3 scripts/verify_apk_16kb.py HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk --expected-target-sdk 36
                 ;;
               *)
                 echo "::error::Unknown module: ${MODULE}"

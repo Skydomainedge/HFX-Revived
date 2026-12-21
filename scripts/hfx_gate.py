@@ -183,6 +183,12 @@ def main(argv: list[str] | None = None) -> int:
                 states = task_states(output, tasks)
                 gates["gradle"] = {"ok": code == 0 and all(s == "passed" for s in states.values()),
                                    "exit": code, "tasks": states, "log": str(logs / "gradle.log")}
+                if states.get(":android:assembleDebug") == "passed":
+                    apk_command = [sys.executable, "-B", str(repo / "scripts/verify_apk_16kb.py"),
+                                   str(repo / "HybridFileXfer-Android/app/build/outputs/apk/debug/android-debug.apk"),
+                                   "--expected-target-sdk", str(values["android.targetSdk"])]
+                    apk_code, _ = run(apk_command, repo, logs / "apk.log")
+                    gates["apk"] = {"ok": apk_code == 0, "exit": apk_code, "log": str(logs / "apk.log")}
                 for module in selected:
                     task = TASKS[module][0]
                     if states[task] != "passed":

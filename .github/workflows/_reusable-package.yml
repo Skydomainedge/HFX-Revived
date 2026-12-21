@@ -150,7 +150,7 @@ jobs:
             echo "apk_signing_mode=debug-preview" >> "${GITHUB_OUTPUT}"
           fi
 
-          python3 scripts/verify_apk_16kb.py "${OUT_APK}" --expected-target-sdk 34
+          python3 scripts/verify_apk_16kb.py "${OUT_APK}" --expected-target-sdk 36
 
       - name: Package PC Win-x64 Archive & Generate SHA256SUMS.txt
         shell: bash

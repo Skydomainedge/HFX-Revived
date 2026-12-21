@@ -16,6 +16,8 @@ import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Environment;
 import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.RemoteCallbackList;
 import android.os.RemoteException;
 
@@ -30,6 +32,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -55,6 +59,9 @@ import top.weixiansen574.hybridfilexfer.core.ipc.IpcPayloads;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2ContractEngine;
 import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2Dtos;
 import top.weixiansen574.hybridfilexfer.core.ipc.SessionState;
+import top.weixiansen574.hybridfilexfer.core.ipc.JsonRpcError;
+import top.weixiansen574.hybridfilexfer.core.ipc.JsonRpcResponse;
+import top.weixiansen574.hybridfilexfer.core.lifecycle.BoundedShutdownCoordinator.Task;
 import top.weixiansen574.hybridfilexfer.droidcore.HFXServer;
 
 /**
@@ -81,6 +88,10 @@ public class HfxEngineService extends Service {
     private final AtomicBoolean foregroundActive = new AtomicBoolean(false);
     private final AtomicLong lastNotificationUpdateMs = new AtomicLong(0L);
     private final Object ioBindLock = new Object();
+    private final ForegroundServiceLifetime lifetime = new ForegroundServiceLifetime();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Set<LocalSocket> bridgeClients = ConcurrentHashMap.newKeySet();
+    private CountDownLatch pendingIoBind;
 
     private HfxEngineController controller;
     private NsdAdvertiser nsdAdvertiser;
@@ -94,32 +105,32 @@ public class HfxEngineService extends Service {
     private final IHfxEngine.Stub binder = new IHfxEngine.Stub() {
         @Override
         public String executeCommand(String method, String paramsJson) {
-            return controller.dispatchCommandJson(method, paramsJson);
+            return dispatchCommandJson(method, paramsJson);
         }
 
         @Override
         public String getSnapshotJson() {
-            return controller.dispatchCommandJson(IpcMethods.ENGINE_GET_SNAPSHOT, null);
+            return dispatchCommandJson(IpcMethods.ENGINE_GET_SNAPSHOT, null);
         }
 
         @Override
         public String refreshNicsJson() {
-            return controller.dispatchCommandJson(IpcMethods.ENGINE_REFRESH_NICS, null);
+            return dispatchCommandJson(IpcMethods.ENGINE_REFRESH_NICS, null);
         }
 
         @Override
         public String startServer(String paramsJson) {
-            return controller.dispatchCommandJson(IpcMethods.SERVER_START, paramsJson);
+            return dispatchCommandJson(IpcMethods.SERVER_START, paramsJson);
         }
 
         @Override
         public String stopServer() {
-            return controller.dispatchCommandJson(IpcMethods.SERVER_STOP, null);
+            return dispatchCommandJson(IpcMethods.SERVER_STOP, null);
         }
 
         @Override
         public String disconnect() {
-            return controller.dispatchCommandJson(IpcMethods.SESSION_DISCONNECT, null);
+            return dispatchCommandJson(IpcMethods.SESSION_DISCONNECT, null);
         }
 
         @Override
@@ -127,7 +138,7 @@ public class HfxEngineService extends Service {
             IpcPayloads.FsListParams p = new IpcPayloads.FsListParams();
             p.side = side;
             p.path = path;
-            return controller.dispatchCommandJson(IpcMethods.FS_LIST, IpcJson.toJson(p));
+            return dispatchCommandJson(IpcMethods.FS_LIST, IpcJson.toJson(p));
         }
 
         @Override
@@ -136,7 +147,7 @@ public class HfxEngineService extends Service {
             p.side = side;
             p.parent = parent;
             p.child = child;
-            return controller.dispatchCommandJson(IpcMethods.FS_MKDIR, IpcJson.toJson(p));
+            return dispatchCommandJson(IpcMethods.FS_MKDIR, IpcJson.toJson(p));
         }
 
         @Override
@@ -144,29 +155,29 @@ public class HfxEngineService extends Service {
             IpcPayloads.FsDeleteParams p = new IpcPayloads.FsDeleteParams();
             p.side = side;
             p.path = path;
-            return controller.dispatchCommandJson(IpcMethods.FS_DELETE, IpcJson.toJson(p));
+            return dispatchCommandJson(IpcMethods.FS_DELETE, IpcJson.toJson(p));
         }
 
         @Override
         public String startTransfer(String paramsJson) {
-            return controller.dispatchCommandJson(IpcMethods.TRANSFER_START, paramsJson);
+            return dispatchCommandJson(IpcMethods.TRANSFER_START, paramsJson);
         }
 
         @Override
         public String cancelTransfer() {
-            return controller.dispatchCommandJson(IpcMethods.TRANSFER_CANCEL, null);
+            return dispatchCommandJson(IpcMethods.TRANSFER_CANCEL, null);
         }
 
         @Override
         public void registerCallback(IHfxEngineCallback callback) {
-            if (callback != null) {
+            if (callback != null && !lifetime.isStopping()) {
                 callbacks.register(callback);
             }
         }
 
         @Override
         public void unregisterCallback(IHfxEngineCallback callback) {
-            if (callback != null) {
+            if (callback != null && !lifetime.isStopping()) {
                 callbacks.unregister(callback);
             }
         }
@@ -409,11 +420,13 @@ public class HfxEngineService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!lifetime.onStart(startId)) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if (intent != null) {
             if (ACTION_STOP_ENGINE.equals(intent.getAction())) {
-                controller.stopServer();
-                stopForegroundNotification();
-                stopSelf();
+                lifetime.stop(this::stopStartedLifetime, cleanupTasks());
                 return START_NOT_STICKY;
             }
             if (intent.getBooleanExtra(EXTRA_ENABLE_LOCAL_SOCKET_BRIDGE, false)) {
@@ -430,17 +443,41 @@ public class HfxEngineService extends Service {
 
     @Override
     public void onDestroy() {
-        stopLocalSocketBridge();
-        if (controller != null) {
-            controller.shutdown();
-        }
-        if (nsdAdvertiser != null) {
-            nsdAdvertiser.stopAdvertising();
-        }
-        unbindActiveIoService();
-        stopForegroundNotification();
-        callbacks.kill();
+        lifetime.stop(this::stopStartedLifetime, cleanupTasks());
         super.onDestroy();
+    }
+
+    @Override
+    public void onTimeout(int startId, int foregroundServiceType) {
+        if ((foregroundServiceType & ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0) {
+            lifetime.onTimeout(startId, this::stopStartedLifetime, cleanupTasks());
+        }
+    }
+
+    private void stopStartedLifetime() {
+        mainHandler.removeCallbacksAndMessages(null);
+        try {
+            stopForegroundNotification();
+        } finally {
+            stopSelf();
+        }
+    }
+
+    private List<Task> cleanupTasks() {
+        return Arrays.asList(
+                new Task("controller", () -> { if (controller != null) controller.shutdown(); }),
+                new Task("local-bridge", this::stopLocalSocketBridge),
+                new Task("advertising", () -> { if (nsdAdvertiser != null) nsdAdvertiser.stopAdvertising(); }),
+                new Task("io-service", this::unbindActiveIoService),
+                new Task("callbacks", callbacks::kill));
+    }
+
+    private String dispatchCommandJson(String method, String paramsJson) {
+        if (lifetime.isStopping()) {
+            return IpcJson.toJson(JsonRpcResponse.error(null, JsonRpcError.INVALID_STATE,
+                    "Engine service stopped; reconnect explicitly"));
+        }
+        return controller.dispatchCommandJson(method, paramsJson);
     }
 
     /**
@@ -448,7 +485,7 @@ public class HfxEngineService extends Service {
      * abstract domain socket ({@code @hfx_engine_ipc}) for future Flutter / KMP / external shells.
      */
     public synchronized void startLocalSocketBridge() {
-        if (localBridgeRunning) {
+        if (localBridgeRunning || lifetime.isStopping()) {
             return;
         }
         try {
@@ -461,6 +498,13 @@ public class HfxEngineService extends Service {
                     while (localBridgeRunning) {
                         try {
                             final LocalSocket client = server.accept();
+                            synchronized (HfxEngineService.this) {
+                                if (!localBridgeRunning || lifetime.isStopping()) {
+                                    client.close();
+                                    break;
+                                }
+                                bridgeClients.add(client);
+                            }
                             Thread clientThread = new Thread(new Runnable() {
                                 @Override
                                 public void run() {
@@ -494,6 +538,10 @@ public class HfxEngineService extends Service {
             } catch (IOException ignored) {
             }
         }
+        for (LocalSocket client : bridgeClients) {
+            try { client.close(); } catch (IOException ignored) { }
+        }
+        bridgeClients.clear();
     }
 
     private void serveLocalSocketClient(LocalSocket client) {
@@ -524,7 +572,7 @@ public class HfxEngineService extends Service {
             controller.addEventListener(bridgeListener);
             try {
                 String line;
-                while (open.get() && localBridgeRunning && (line = reader.readLine()) != null) {
+                while (open.get() && localBridgeRunning && !lifetime.isStopping() && (line = reader.readLine()) != null) {
                     String trimmed = line.trim();
                     if (trimmed.isEmpty()) continue;
                     String responseLine = controller.dispatchRawJsonRpcLine(trimmed);
@@ -539,11 +587,16 @@ public class HfxEngineService extends Service {
                 controller.removeEventListener(bridgeListener);
             }
         } catch (IOException ignored) {
+        } finally {
+            bridgeClients.remove(client);
         }
     }
 
     private void handleControllerEvent(String eventName, Object payload) {
-        updateForegroundForEvent(eventName, payload);
+        if (lifetime.isStopping()) return;
+        mainHandler.post(() -> {
+            if (!lifetime.isStopping()) updateForegroundForEvent(eventName, payload);
+        });
         broadcastToAidlCallbacks(eventName, IpcJson.toJson(payload));
     }
 
@@ -624,6 +677,7 @@ public class HfxEngineService extends Service {
     }
 
     private void startOrUpdateForegroundNotification(String contentText, boolean forceImmediate) {
+        if (lifetime.isStopping()) return;
         long now = System.currentTimeMillis();
         if (!forceImmediate && foregroundActive.get()
                 && (now - lastNotificationUpdateMs.get()) < NOTIFICATION_THROTTLE_MS) {
@@ -638,10 +692,10 @@ public class HfxEngineService extends Service {
                 startService(new Intent(this, HfxEngineService.class));
             } catch (Exception ignored) {
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            } else {
-                startForeground(NOTIFICATION_ID, notification);
+            } catch (android.app.ForegroundServiceStartNotAllowedException exhaustedOrBackgroundStart) {
+                lifetime.stop(this::stopStartedLifetime, cleanupTasks());
             }
         } else {
             NotificationManager nm = getSystemService(NotificationManager.class);
@@ -698,22 +752,23 @@ public class HfxEngineService extends Service {
     }
 
     private top.weixiansen574.hybridfilexfer.aidl.IIOService bindIoServiceSync(boolean useShizuku) throws Exception {
-        synchronized (ioBindLock) {
-            unbindActiveIoService();
-            final CountDownLatch latch = new CountDownLatch(1);
-            final AtomicReference<top.weixiansen574.hybridfilexfer.aidl.IIOService> ref = new AtomicReference<>(null);
-
-            ServiceConnection conn = new ServiceConnection() {
-                @Override
-                public void onServiceConnected(ComponentName name, IBinder service) {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<top.weixiansen574.hybridfilexfer.aidl.IIOService> ref = new AtomicReference<>(null);
+        ServiceConnection conn = new ServiceConnection() {
+            @Override
+            public void onServiceConnected(ComponentName name, IBinder service) {
+                if (!lifetime.isStopping()) {
                     ref.set(top.weixiansen574.hybridfilexfer.aidl.IIOService.Stub.asInterface(service));
-                    latch.countDown();
                 }
+                latch.countDown();
+            }
 
-                @Override
-                public void onServiceDisconnected(ComponentName name) {
-                }
-            };
+            @Override
+            public void onServiceDisconnected(ComponentName name) { }
+        };
+        synchronized (ioBindLock) {
+            if (lifetime.isStopping()) throw new IOException("Engine service is stopping");
+            unbindActiveIoService();
 
             if (useShizuku) {
                 Shizuku.bindUserService(IOService.getUserServiceArgs(this), conn);
@@ -727,11 +782,24 @@ public class HfxEngineService extends Service {
 
             this.activeIoConnection = conn;
             this.activeIoIsShizuku = useShizuku;
-
-            if (!latch.await(IO_SERVICE_BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS) || ref.get() == null) {
-                unbindActiveIoService();
-                throw new IOException("Timed out waiting for IIOService connection (shizuku=" + useShizuku + ")");
+            this.pendingIoBind = latch;
+        }
+        // Never hold ioBindLock while waiting: timeout cleanup must be able to cancel the bind.
+        boolean connected;
+        try {
+            connected = latch.await(IO_SERVICE_BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            synchronized (ioBindLock) {
+                if (activeIoConnection == conn) unbindActiveIoService();
             }
+            throw interrupted;
+        }
+        synchronized (ioBindLock) {
+            if (!connected || ref.get() == null || lifetime.isStopping() || activeIoConnection != conn) {
+                if (activeIoConnection == conn) unbindActiveIoService();
+                throw new IOException("IIOService bind cancelled or timed out");
+            }
+            pendingIoBind = null;
             return ref.get();
         }
     }
@@ -742,10 +810,16 @@ public class HfxEngineService extends Service {
             boolean isShizuku = this.activeIoIsShizuku;
             this.activeIoConnection = null;
             this.activeIoIsShizuku = false;
+            if (pendingIoBind != null) {
+                pendingIoBind.countDown();
+                pendingIoBind = null;
+            }
             if (conn != null) {
                 try {
                     if (isShizuku) {
-                        Shizuku.unbindUserService(IOService.getUserServiceArgs(this), conn, true);
+                        // Detach only our connection: removing the shared user service can kill
+                        // a replacement Service instance that has already bound to it.
+                        Shizuku.unbindUserService(IOService.getUserServiceArgs(this), conn, false);
                     } else {
                         unbindService(conn);
                     }

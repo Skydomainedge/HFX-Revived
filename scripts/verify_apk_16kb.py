@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Verify Android APK 16 KB ELF page alignment (all ABIs), uncompressed ZIP 16 KB alignment,
-zipalign -c -P 16 -v 4 verification, and targetSdk == 34 lock (HFX-Revived v4.5-0 M-0a / TC-02).
+zipalign -c -P 16 -v 4 verification, and targetSdk == 36 lock (PR-4 Android 16).
 
 Zero third-party dependencies (Python 3 stdlib only).
 """
@@ -18,7 +18,24 @@ import sys
 import zipfile
 from pathlib import Path
 
+from hfx_gate import policy
+
 PAGE_16K = 16384
+
+
+def sdk_metadata_errors(badging: str, expected: dict[str, int]) -> list[str]:
+    patterns = {
+        "minSdk": r"(?:minSdkVersion|sdkVersion):'(\d+)'",
+        "targetSdk": r"targetSdkVersion:'(\d+)'",
+        "compileSdk": r"compileSdkVersion='(\d+)'",
+    }
+    errors = []
+    for name, pattern in patterns.items():
+        match = re.search(pattern, badging)
+        actual = int(match.group(1)) if match else None
+        if actual != expected[name]:
+            errors.append(f"{name} mismatch: expected {expected[name]}, got {actual}")
+    return errors
 
 
 def parse_elf_pt_loads(blob: bytes) -> tuple[int, list[tuple[int, int, int, bool]]]:
@@ -179,18 +196,14 @@ def verify_apk(apk_path: Path, expected_target_sdk: int | None, skip_zipalign: b
             if proc.returncode != 0:
                 errors.append(f"aapt2 dump badging failed (rc={proc.returncode})")
             else:
-                m_target = re.search(r"targetSdkVersion:'(\d+)'", proc.stdout)
-                m_min = re.search(r"(?:minSdkVersion|sdkVersion):'(\d+)'", proc.stdout)
-                m_compile = re.search(r"compileSdkVersion='(\d+)'", proc.stdout)
-                actual_target = int(m_target.group(1)) if m_target else -1
-                if actual_target != expected_target_sdk:
-                    errors.append(f"targetSdkVersion mismatch: expected {expected_target_sdk}, got {actual_target}")
-                else:
-                    print(
-                        f"[PASS] APK SDK metadata: minSdk={m_min.group(1) if m_min else '?'}, "
-                        f"targetSdk={actual_target} (locked == {expected_target_sdk}), "
-                        f"compileSdk={m_compile.group(1) if m_compile else '?'}"
-                    )
+                values = policy(Path(__file__).resolve().parents[1])
+                expected = {name: values[f"android.{name}"] for name in ("minSdk", "targetSdk", "compileSdk")}
+                expected["targetSdk"] = expected_target_sdk
+                sdk_errors = sdk_metadata_errors(proc.stdout, expected)
+                errors.extend(sdk_errors)
+                if not sdk_errors:
+                    print(f"[PASS] APK SDK metadata: minSdk={expected['minSdk']}, "
+                          f"targetSdk={expected['targetSdk']}, compileSdk={expected['compileSdk']}")
 
     print(
         f"\n=== 16KB ELF Gate Summary ===\n"
@@ -206,7 +219,7 @@ def verify_apk(apk_path: Path, expected_target_sdk: int | None, skip_zipalign: b
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify APK 16 KB ELF alignment and targetSdk lock.")
     parser.add_argument("apk", type=Path, help="Path to APK file")
-    parser.add_argument("--expected-target-sdk", type=int, default=34, help="Expected targetSdkVersion (default: 34)")
+    parser.add_argument("--expected-target-sdk", type=int, default=36, help="Expected targetSdkVersion (default: 36)")
     parser.add_argument("--skip-zipalign", action="store_true", help="Skip zipalign check")
     args = parser.parse_args()
     return verify_apk(args.apk, args.expected_target_sdk, args.skip_zipalign)

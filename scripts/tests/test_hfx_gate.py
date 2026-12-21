@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hfx_gate as gate
+import verify_apk_16kb as apk_gate
 
 
 class GateTests(unittest.TestCase):
@@ -21,7 +22,7 @@ class GateTests(unittest.TestCase):
         for folder in ("scripts", "core", "pc-engine", "pc-shell", "gradle"):
             (self.repo / folder).mkdir()
         (self.repo / "scripts/gate-policy.properties").write_text(
-            "core.release=17\npc.release=21\nandroid.minSdk=34\nandroid.targetSdk=34\nandroid.compileSdk=37\n", encoding="utf-8")
+            "core.release=17\npc.release=21\nandroid.minSdk=34\nandroid.targetSdk=36\nandroid.compileSdk=37\n", encoding="utf-8")
         (self.repo / "core/build.gradle.kts").write_text(
             "sourceCompatibility = JavaVersion.VERSION_17\n"
             "targetCompatibility = JavaVersion.VERSION_17\noptions.release.set(17)\n", encoding="utf-8")
@@ -31,7 +32,7 @@ class GateTests(unittest.TestCase):
                 "sourceCompatibility = JavaVersion.VERSION_21\n"
                 "targetCompatibility = JavaVersion.VERSION_21\noptions.release.set(21)\n", encoding="utf-8")
         (self.repo / "gradle/libs.versions.toml").write_text(
-            'minSdk = "34"\ntargetSdk = "34"\ncompileSdk = "37"\n', encoding="utf-8")
+            'minSdk = "34"\ntargetSdk = "36"\ncompileSdk = "37"\n', encoding="utf-8")
 
     def test_current_policy_rejects_unapproved_java_and_sdk_changes(self):
         values = gate.policy(self.repo)
@@ -39,6 +40,35 @@ class GateTests(unittest.TestCase):
         (self.repo / "core/build.gradle.kts").write_text("options.release.set(8)\n", encoding="utf-8")
         (self.repo / "gradle/libs.versions.toml").write_text('targetSdk = "35"\n', encoding="utf-8")
         self.assertEqual(len(gate.config_errors(self.repo, values)), 6)
+
+    def test_apk_metadata_rejects_old_target_and_missing_or_wrong_sdk_fields(self):
+        expected = dict(minSdk=34, targetSdk=36, compileSdk=37)
+        correct = "sdkVersion:'34' targetSdkVersion:'36' package: compileSdkVersion='37'"
+        self.assertEqual(apk_gate.sdk_metadata_errors(correct, expected), [])
+        for old, new in (("targetSdkVersion:'36'", "targetSdkVersion:'34'"),
+                         ("sdkVersion:'34'", "sdkVersion:'24'"),
+                         ("compileSdkVersion='37'", "compileSdkVersion='36'"),
+                         ("compileSdkVersion='37'", "")):
+            with self.subTest(new=new):
+                self.assertEqual(len(apk_gate.sdk_metadata_errors(correct.replace(old, new), expected)), 1)
+
+    def test_built_apk_failure_keeps_unified_gate_red(self):
+        calls = []
+        def fake_run(command, repo, log):
+            calls.append(log.name)
+            if log.name == "gradle.log":
+                return 0, "\n".join(f"> Task {task}" for task in gate.TASKS["android"])
+            if log.name == "apk.log":
+                self.assertEqual(command[-2:], ["--expected-target-sdk", "36"])
+                return 1, "SDK mismatch"
+            return 0, ""
+        output = io.StringIO()
+        with patch.object(gate, "ROOT", self.repo), patch.object(gate, "run", side_effect=fake_run), \
+                patch.object(gate, "junit_totals", return_value=dict(tests=2, failures=0, errors=0, skipped=0)), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(gate.main(["--mode", "fast", "--modules", "android"]), 1)
+        self.assertIn("apk.log", calls)
+        self.assertFalse(json.loads(output.getvalue())["gates"]["apk"]["ok"])
 
     def test_java17_requires_release_api_fence_beyond_source_and_target(self):
         path = self.repo / "core/build.gradle.kts"

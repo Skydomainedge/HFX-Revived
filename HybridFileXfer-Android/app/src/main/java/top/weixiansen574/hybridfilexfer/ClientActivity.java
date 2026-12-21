@@ -1,6 +1,7 @@
 package top.weixiansen574.hybridfilexfer;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
 
 import android.annotation.SuppressLint;
@@ -13,7 +14,6 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.Bundle;
 import android.os.IBinder;
-import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.ImageView;
@@ -54,6 +54,14 @@ public class ClientActivity extends AppCompatActivity implements ServiceConnecti
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_client);
+        EdgeToEdgeInsets.install(this);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                Toast.makeText(ClientActivity.this, R.string.need_to_disconnect_on_the_server_side,
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
         context = this;
         Intent intent = getIntent();
         Bundle extras = intent.getExtras();
@@ -317,16 +325,6 @@ public class ClientActivity extends AppCompatActivity implements ServiceConnecti
             unbindService();
         }
         super.onDestroy();
-    }
-
-    @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            Toast.makeText(this, R.string.need_to_disconnect_on_the_server_side, Toast.LENGTH_SHORT).show();
-            return true;
-
-        }
-        return false;
     }
 
     private static class Holder {

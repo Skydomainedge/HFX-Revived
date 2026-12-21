@@ -1,5 +1,7 @@
 package top.weixiansen574.hybridfilexfer;
 
+import androidx.activity.OnBackPressedCallback;
+
 import android.Manifest;
 import android.content.ComponentName;
 import android.content.Context;
@@ -114,6 +116,13 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_qr_scan);
+        EdgeToEdgeInsets.install(this);
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                finishWithTransition();
+            }
+        });
 
         previewView = findViewById(R.id.qr_preview_view);
         overlayView = findViewById(R.id.qr_scan_overlay);
@@ -351,12 +360,6 @@ public class QrScanActivity extends AppCompatActivity implements ServiceConnecti
             finish();
             overridePendingTransition(R.anim.hfx_fade_in, R.anim.hfx_slide_out_right);
         }
-    }
-
-    @Override
-    public void onBackPressed() {
-        super.onBackPressed();
-        overridePendingTransition(R.anim.hfx_fade_in, R.anim.hfx_slide_out_right);
     }
 
     @Override

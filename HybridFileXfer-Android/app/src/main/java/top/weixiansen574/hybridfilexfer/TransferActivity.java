@@ -94,6 +94,7 @@ public class TransferActivity extends AppCompatActivity implements ServiceConnec
         super.onCreate(savedInstanceState);
         context = this;
         setContentView(R.layout.activity_transfer);
+        EdgeToEdgeInsets.install(this);
         Toolbar toolbar = findViewById(R.id.toolbar);
         setSupportActionBar(toolbar);
 

@@ -76,6 +76,7 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        EdgeToEdgeInsets.install(this);
         context = this;
         config = Config.getInstance(context);
         startServerBtn = findViewById(R.id.start_server);
