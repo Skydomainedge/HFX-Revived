@@ -20,6 +20,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.RemoteCallbackList;
 import android.os.RemoteException;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
@@ -32,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -91,7 +95,7 @@ public class HfxEngineService extends Service {
     private final Object ioBindLock = new Object();
     private final ForegroundServiceLifetime lifetime = new ForegroundServiceLifetime();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Set<LocalSocket> bridgeClients = ConcurrentHashMap.newKeySet();
+    private final Map<LocalSocket, LocalServerSocket> bridgeClients = new ConcurrentHashMap<>();
     private CountDownLatch pendingIoBind;
     private Shizuku.UserServiceArgs ownedIoServiceArgs;
 
@@ -502,26 +506,26 @@ public class HfxEngineService extends Service {
             Thread acceptThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    while (localBridgeRunning) {
+                    while (localBridgeRunning && localBridgeServer == server) {
                         try {
                             final LocalSocket client = server.accept();
                             synchronized (HfxEngineService.this) {
-                                if (!localBridgeRunning || lifetime.isStopping()) {
+                                if (!localBridgeRunning || localBridgeServer != server || lifetime.isStopping()) {
                                     client.close();
                                     break;
                                 }
-                                bridgeClients.add(client);
+                                bridgeClients.put(client, server);
+                                Thread clientThread = new Thread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        serveLocalSocketClient(client);
+                                    }
+                                }, "hfx-local-ipc-client");
+                                clientThread.setDaemon(true);
+                                clientThread.start();
                             }
-                            Thread clientThread = new Thread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    serveLocalSocketClient(client);
-                                }
-                            }, "hfx-local-ipc-client");
-                            clientThread.setDaemon(true);
-                            clientThread.start();
                         } catch (IOException e) {
-                            if (!localBridgeRunning) {
+                            if (!localBridgeRunning || localBridgeServer != server) {
                                 break;
                             }
                         }
@@ -540,18 +544,27 @@ public class HfxEngineService extends Service {
         LocalServerSocket srv = this.localBridgeServer;
         this.localBridgeServer = null;
         if (srv != null) {
+            // close alone can leave Linux accept blocked with a reference to the listener.
+            // Shut down this generation before closing its descriptor; never wait on main.
+            try {
+                Os.shutdown(srv.getFileDescriptor(), OsConstants.SHUT_RDWR);
+            } catch (ErrnoException ignored) {
+            }
             try {
                 srv.close();
             } catch (IOException ignored) {
             }
         }
-        for (LocalSocket client : bridgeClients) {
+        for (LocalSocket client : bridgeClients.keySet()) {
+            try { client.shutdownInput(); } catch (IOException ignored) { }
+            try { client.shutdownOutput(); } catch (IOException ignored) { }
             try { client.close(); } catch (IOException ignored) { }
         }
         bridgeClients.clear();
     }
 
     private void serveLocalSocketClient(LocalSocket client) {
+        final LocalServerSocket server = bridgeClients.get(client);
         final Object writeLock = new Object();
         final AtomicBoolean open = new AtomicBoolean(true);
         try (LocalSocket sock = client;
@@ -579,7 +592,9 @@ public class HfxEngineService extends Service {
             controller.addEventListener(bridgeListener);
             try {
                 String line;
-                while (open.get() && localBridgeRunning && !lifetime.isStopping() && (line = reader.readLine()) != null) {
+                while (open.get() && localBridgeRunning && localBridgeServer == server
+                        && !lifetime.isStopping() && (line = reader.readLine()) != null) {
+                    if (localBridgeServer != server || lifetime.isStopping()) break;
                     String trimmed = line.trim();
                     if (trimmed.isEmpty()) continue;
                     String responseLine = controller.dispatchRawJsonRpcLine(trimmed);

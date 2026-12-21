@@ -155,7 +155,10 @@ def main(argv: list[str] | None = None) -> int:
                 errors = bytecode_errors(repo, release, module)
                 gates[f"{module}_bytecode"] = {"ok": not errors, "errors": errors[:10]}
         if not (args.check_config or args.check_bytecode):
-            logs = repo / "build/pr0"
+            log_root = (repo / "build/pr0").resolve()
+            logs = Path(os.environ.get("HFX_GATE_LOG_DIR", str(log_root))).resolve()
+            if not logs.is_relative_to(log_root):
+                raise ValueError("HFX_GATE_LOG_DIR must stay within the selected repo build/pr0")
             logs.mkdir(parents=True, exist_ok=True)
             commands = {
                 "governance": [sys.executable, "-B", str(repo / ".github/scripts/check_format_and_governance.py"), "--working-tree"],

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -15,7 +16,28 @@ import verify_apk_16kb as apk_gate
 
 
 class GateTests(unittest.TestCase):
+    def test_log_override_keeps_old_evidence_and_rejects_escape_before_writing(self):
+        destination=self.repo / "build/pr0/pr4-accept/full"
+        seen=[]
+        def fake_run(command, repo, log):
+            seen.append(log.parent)
+            return 0, ""
+        with patch.object(gate, "ROOT", self.repo), patch.object(gate, "run", side_effect=fake_run), \
+                patch.dict(os.environ, {"HFX_GATE_LOG_DIR":str(destination)}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.main(["--mode","static-only"]),0)
+        self.assertEqual(len(seen),3);self.assertTrue(all(path==destination for path in seen))
+        outside=self.repo / "forbidden"
+        with patch.object(gate, "ROOT", self.repo), patch.object(gate, "run") as runner, \
+                patch.dict(os.environ, {"HFX_GATE_LOG_DIR":str(outside)}), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.main(["--mode","static-only"]),1)
+            runner.assert_not_called()
+        self.assertFalse(outside.exists())
+
     def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("HFX_GATE_LOG_DIR", None)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.repo = Path(self.temporary.name).resolve()

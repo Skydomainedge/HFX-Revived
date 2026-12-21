@@ -65,6 +65,86 @@ public class Pr4TeardownTest {
 
     private static long delta(long end,long start){return end<0?-1:end-start;}
 
+    private static Thread blockedBridgeThread(String name, String method) {
+        long deadline=SystemClock.elapsedRealtime()+2000;
+        do {
+            for(java.util.Map.Entry<Thread,StackTraceElement[]> entry:Thread.getAllStackTraces().entrySet()) {
+                if(!entry.getKey().getName().equals(name))continue;
+                boolean localFrame=false,nativeFrame=false;
+                for(StackTraceElement frame:entry.getValue())
+                    if(frame.getClassName().startsWith("android.net.Local") && frame.getMethodName().equals(method))localFrame=true;
+                    else if(frame.isNativeMethod())nativeFrame=true;
+                if(localFrame && nativeFrame)return entry.getKey();
+            }
+            SystemClock.sleep(5);
+        }while(SystemClock.elapsedRealtime()<deadline);
+        throw new AssertionError(name+" not observed blocked in "+method);
+    }
+
+    private static void bridgeSnapshot(android.net.LocalSocket socket, int id) throws Exception {
+        socket.setSoTimeout(2000);
+        String request="{\"jsonrpc\":\"2.0\",\"id\":"+id+",\"method\":\"engine.get_snapshot\"}\n";
+        socket.getOutputStream().write(request.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.InputStreamReader(
+                socket.getInputStream(),java.nio.charset.StandardCharsets.UTF_8));
+        String line;
+        do {line=reader.readLine();assertNotNull("bridge closed before response",line);}
+        while(!new org.json.JSONObject(line).has("id"));
+        org.json.JSONObject response=new org.json.JSONObject(line);
+        assertEquals(id,response.getInt("id"));assertTrue(response.has("result"));
+        assertFalse(response.has("error"));
+    }
+
+    @Test public void localBridgeStopAndImmediateRestart() throws Exception {
+        final CountDownLatch connected=new CountDownLatch(1);final HfxEngineService[] owner=new HfxEngineService[1];
+        ServiceConnection binding=new ServiceConnection(){
+            @Override public void onServiceConnected(ComponentName name,IBinder binder){
+                try{owner[0]=(HfxEngineService)field(binder,"this$0");}
+                catch(Exception failure){throw new AssertionError(failure);}connected.countDown();
+            }
+            @Override public void onServiceDisconnected(ComponentName name){}
+        };
+        boolean bound=ctx.bindService(new Intent(ctx,HfxEngineService.class),binding,Context.BIND_AUTO_CREATE);
+        assertTrue(bound);
+        try {
+            assertTrue(connected.await(10,TimeUnit.SECONDS));
+            ins.runOnMainSync(owner[0]::startLocalSocketBridge);
+            Thread firstAccept=blockedBridgeThread("hfx-local-ipc-accept","accept");
+            try(android.net.LocalSocket first=new android.net.LocalSocket()) {
+                first.connect(new android.net.LocalSocketAddress(HfxEngineService.ABSTRACT_SOCKET_NAME));
+                bridgeSnapshot(first,71);
+                Thread firstClient=blockedBridgeThread("hfx-local-ipc-client","read");
+                long start=SystemClock.elapsedRealtimeNanos();
+                long[] mainStopNs=new long[1];
+                ins.runOnMainSync(()->{long now=SystemClock.elapsedRealtimeNanos();owner[0].stopLocalSocketBridge();
+                    mainStopNs[0]=SystemClock.elapsedRealtimeNanos()-now;owner[0].startLocalSocketBridge();});
+                // Join only on the instrumentation thread; main must already have returned.
+                firstAccept.join(1000);firstClient.join(1000);
+                assertFalse("old accept survived restart",firstAccept.isAlive());
+                assertFalse("idle old client survived stop",firstClient.isAlive());
+                assertTrue(SystemClock.elapsedRealtimeNanos()-start<TimeUnit.MILLISECONDS.toNanos(3500));
+                try(android.net.LocalSocket second=new android.net.LocalSocket()) {
+                    second.connect(new android.net.LocalSocketAddress(HfxEngineService.ABSTRACT_SOCKET_NAME));
+                    bridgeSnapshot(second,72);
+                    Thread nextAccept=blockedBridgeThread("hfx-local-ipc-accept","accept");
+                    Thread nextClient=blockedBridgeThread("hfx-local-ipc-client","read");
+                    assertTrue(nextAccept!=firstAccept);
+                    ins.runOnMainSync(owner[0]::stopLocalSocketBridge);
+                    nextAccept.join(1000);nextClient.join(1000);
+                    assertFalse(nextAccept.isAlive());assertFalse(nextClient.isAlive());
+                    assertTrue(((java.util.Map<?,?>)field(owner[0],"bridgeClients")).isEmpty());
+                    assertNull(field(owner[0],"localBridgeServer"));
+                    note("PR4_BRIDGE blocked_accept_observed=true idle_client_observed=true main_stop_ns="+mainStopNs[0]
+                            +" main_returned=true immediate_restart=true snapshots=2 old_workers_gone=true next_workers_gone=true clients_empty=true");
+                }
+            }
+        }finally {
+            if(owner[0]!=null)ins.runOnMainSync(owner[0]::stopLocalSocketBridge);
+            ctx.unbindService(binding);ctx.stopService(new Intent(ctx,HfxEngineService.class));
+            if(owner[0]!=null)assertTrue(((CountDownLatch)field(field(owner[0],"lifetime"),"finished")).await(3500,TimeUnit.MILLISECONDS));
+        }
+    }
+
     private boolean servicePresent() {
         ActivityManager manager=(ActivityManager)ctx.getSystemService(Context.ACTIVITY_SERVICE);
         for (ActivityManager.RunningServiceInfo info:manager.getRunningServices(100))
@@ -254,6 +334,8 @@ public class Pr4TeardownTest {
             String extra=(String)field(HfxEngineService.class,"EXTRA_ENABLE_LOCAL_SOCKET_BRIDGE");
             ctx.startService(new Intent(ctx,HfxEngineService.class).putExtra(extra,true));
             ins.waitForIdleSync();
+            Thread blockedAccept=blockedBridgeThread("hfx-local-ipc-accept","accept");
+            note("PR4_ACCEPT_PRECONDITION blocked_in_local_accept=true alive="+blockedAccept.isAlive());
             Set<Thread> owned=new HashSet<>(); collect(owned);
             assertTrue(owned.stream().anyMatch(t->t.getName().equals("hfx-android-server") && t.isAlive()));
             assertTrue(owned.stream().anyMatch(t->t.getName().equals("hfx-local-ipc-accept") && t.isAlive()));
@@ -267,6 +349,7 @@ public class Pr4TeardownTest {
             Activity closing=activity; ins.runOnMainSync(closing::finish); activity=null;
             ctx.unbindService(binding); bound=false;
             long stoppedAt=-1, binderAt=-1, workersAt=-1, serviceAt=-1, cleanupAt=-1;
+            long acceptAt=-1,executorsAt=-1;
             int living=1; boolean present=true, terminated=false;
             long elapsed;
             do {
@@ -277,6 +360,8 @@ public class Pr4TeardownTest {
                 if (cleanup.getCount()==0 && cleanupAt<0) cleanupAt=now;
                 living=0; for (Thread thread:owned) if(thread.isAlive()) living++;
                 terminated=true; for (ExecutorService executor:executors) terminated &= executor.isTerminated();
+                if(!blockedAccept.isAlive() && acceptAt<0)acceptAt=now;
+                if(terminated && executorsAt<0)executorsAt=now;
                 if(living==0 && terminated && workersAt<0) workersAt=now;
                 present=servicePresent(); if(!present && serviceAt<0)serviceAt=SystemClock.elapsedRealtimeNanos();
                 elapsed=SystemClock.elapsedRealtimeNanos()-start;
@@ -287,6 +372,7 @@ public class Pr4TeardownTest {
             note("PR4_TEARDOWN elapsed_ns="+elapsed+" stopped_ns="+delta(stoppedAt,start)
                     +" binder_dead_ns="+delta(binderAt,start)+" cleanup_done_ns="+delta(cleanupAt,start)
                     +" workers_gone_ns="+delta(workersAt,start)+" service_gone_ns="+delta(serviceAt,start)
+                    +" accept_gone_ns="+delta(acceptAt,start)+" executors_gone_ns="+delta(executorsAt,start)
                     +" owned_threads="+owned.size()+" living="+living+" executors_terminated="+terminated
                     +" service_present="+present+" io_alive="+ioBinder.isBinderAlive()+" app_process_allowed=true");
             for(Thread thread:owned)if(thread.isAlive()) {
@@ -298,6 +384,7 @@ public class Pr4TeardownTest {
                 note("PR4_LIVING thread="+thread.getName()+" state="+thread.getState()+" daemon="+thread.isDaemon()+" stack="+stack);
             }
             assertFalse("IO Binder still alive",ioBinder.isBinderAlive());
+            assertTrue("blocked accept exit not observed",acceptAt>=0);
             assertEquals("cleanup not completed",0,cleanup.getCount());
             assertEquals("owned workers alive",0,living); assertTrue("executors not terminated",terminated);
             assertFalse("framework service still present",present);
