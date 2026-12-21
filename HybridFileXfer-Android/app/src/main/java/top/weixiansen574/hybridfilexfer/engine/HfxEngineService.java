@@ -684,17 +684,15 @@ public class HfxEngineService extends Service {
     }
 
     private void ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) {
-                NotificationChannel channel = new NotificationChannel(
-                        NOTIFICATION_CHANNEL_ID,
-                        getString(R.string.engine_notif_channel_name),
-                        NotificationManager.IMPORTANCE_LOW);
-                channel.setDescription(getString(R.string.engine_notif_channel_desc));
-                channel.setShowBadge(false);
-                nm.createNotificationChannel(channel);
-            }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            NotificationChannel channel = new NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    getString(R.string.engine_notif_channel_name),
+                    NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription(getString(R.string.engine_notif_channel_desc));
+            channel.setShowBadge(false);
+            nm.createNotificationChannel(channel);
         }
     }
 
@@ -729,19 +727,12 @@ public class HfxEngineService extends Service {
 
     private void stopForegroundNotification() {
         if (foregroundActive.compareAndSet(true, false)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_REMOVE);
-            } else {
-                stopForeground(true);
-            }
+            stopForeground(STOP_FOREGROUND_REMOVE);
         }
     }
 
     private Notification buildNotification(String contentText) {
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            piFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
 
         Intent stopIntent = new Intent(this, HfxEngineService.class);
         stopIntent.setAction(ACTION_STOP_ENGINE);
@@ -754,9 +745,7 @@ public class HfxEngineService extends Service {
             contentPendingIntent = PendingIntent.getActivity(this, 0, launchIntent, piFlags);
         }
 
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
-                : new Notification.Builder(this);
+        Notification.Builder builder = new Notification.Builder(this, NOTIFICATION_CHANNEL_ID);
 
         builder.setSmallIcon(R.drawable.logo)
                 .setContentTitle(getString(R.string.app_name))
