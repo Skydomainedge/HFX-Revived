@@ -2,8 +2,8 @@
 agp = "9.5.3"
 shadow = "9.6.1"
 
-compileSdk = "36"
-minSdk = "24"
+compileSdk = "37"
+minSdk = "34"
 targetSdk = "34"
 ndk = "27.3.13750724"
 cmake = "3.22.1"
