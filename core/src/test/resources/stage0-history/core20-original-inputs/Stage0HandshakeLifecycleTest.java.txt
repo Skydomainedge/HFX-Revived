@@ -1,0 +1,132 @@
+package top.weixiansen574.hybridfilexfer.core.stage0;
+
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import org.junit.Assert;
+import org.junit.Test;
+import top.weixiansen574.hybridfilexfer.core.AbstractHFXServer;
+import top.weixiansen574.hybridfilexfer.core.HFXClient;
+import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
+import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
+import top.weixiansen574.hybridfilexfer.core.bean.Directory;
+import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile;
+import top.weixiansen574.hybridfilexfer.core.bean.ServerNetInterface;
+import top.weixiansen574.hybridfilexfer.core.callback.ConnectServerCallback;
+import top.weixiansen574.hybridfilexfer.core.callback.ServerHandshakeCallback;
+import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
+import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+
+/** Ordinary successful protocol setup, then lifecycle-only waiting/closing observations. */
+public class Stage0HandshakeLifecycleTest {
+    @Test(timeout = 20000) public void validConnectionWaitingForBudgetReplySeparatesCloseFromQuiet() throws Exception { scenario(false, false); }
+    @Test(timeout = 20000) public void validControlWaitingForDataHelloSeparatesCloseFromQuiet() throws Exception { scenario(true, false); }
+    @Test(timeout = 20000) public void normalSuccessfulConnectionClosesAndQuiesces() throws Exception { scenario(false, true); }
+    private void scenario(boolean dataHello, boolean normal) throws Exception {
+        Path root = Stage0SamplingSupport.output("handshake-" + (normal ? "normal" : dataHello ? "data-hello" : "budget"));
+        ThreadGroup group = new ThreadGroup("sampling-handshake");
+        CountDownLatch listening = new CountDownLatch(1), reached = new CountDownLatch(1), release = new CountDownLatch(1);
+        BareServer server = new BareServer();
+        FutureTask<Void> serving = new FutureTask<>(() -> {
+            server.startServer(0, Collections.singletonList(new ServerNetInterface("loopback", InetAddress.getLoopbackAddress(), null,
+                    RailType.ADB, 1)), 0, 1, (ServerHandshakeCallback) java.lang.reflect.Proxy.newProxyInstance(
+                            ServerHandshakeCallback.class.getClassLoader(), new Class<?>[] {ServerHandshakeCallback.class},
+                            (proxy, method, args) -> { if ("onServerStarted".equals(method.getName())) listening.countDown(); return null; }));
+            return null;
+        });
+        Thread worker = Stage0SamplingSupport.start(group, serving, "valid-handshake-server");
+        Client client = null; SocketChannel silent = null; FutureTask<Boolean> connecting = null;
+        try {
+            Assert.assertTrue(listening.await(2500, TimeUnit.MILLISECONDS));
+            client = new Client(server.getBoundPort(), reached, release, dataHello, normal);
+            Client active = client;
+            ConnectServerCallback callback = (ConnectServerCallback) java.lang.reflect.Proxy.newProxyInstance(
+                    ConnectServerCallback.class.getClassLoader(), new Class<?>[] {ConnectServerCallback.class},
+                    (proxy, method, args) -> {
+                        if (dataHello && "onConnectingTransferChannel".equals(method.getName())) {
+                            reached.countDown(); release.await(10, TimeUnit.SECONDS);
+                        }
+                        return null;
+                    });
+            connecting = new FutureTask<>(() -> active.connect(callback));
+            Stage0SamplingSupport.start(group, connecting, "valid-handshake-client");
+            if (normal) { Assert.assertTrue(connecting.get(3, TimeUnit.SECONDS)); serving.get(3, TimeUnit.SECONDS); }
+            else {
+                Assert.assertTrue("normal negotiation reached gate", reached.await(3, TimeUnit.SECONDS));
+                if (dataHello) silent = SocketChannel.open(new InetSocketAddress("127.0.0.1", server.getBoundPort()));
+                awaitStack(worker, dataHello ? "readClientHelloWithTimeout" : "startServer", dataHello ? -1 : 275);
+            }
+            long start = System.nanoTime(); server.close(); long returned = System.nanoTime();
+            Assert.assertTrue("API <=3.5s", returned - start <= TimeUnit.MILLISECONDS.toNanos(3500));
+            worker.join(normal ? 100 : 150);
+            boolean liveAfterApi = worker.isAlive();
+            Assert.assertEquals("exact baseline: unpublished wait survives API; normal completed worker is quiet", !normal, liveAfterApi);
+            Assert.assertFalse(server.isControlSessionAlive());
+            Map<String, Object> observation = Stage0SamplingSupport.map("case", dataHello ? "data-hello" : normal ? "normal" : "budget-reply",
+                    "stage_confirmed", true, "api_start_ns", start, "api_end_ns", returned,
+                    "api_ms", Stage0SamplingSupport.ms(returned - start), "server_worker_alive_after_api", liveAfterApi,
+                    "autonomous_quiet_ms", normal ? 0.0 : null, "autonomous_quiet_missing_reason", normal ? null : "WORKER_ALIVE_BEFORE_EXTERNAL_RELEASE",
+                    "worker_state_before_external_cleanup", Stage0SamplingSupport.live(group),
+                    "allocated_buffers", server.getAllocatedBufferCount(), "shutdown_report", "NOT_RETURNED_BY_SERVER_CLOSE_API");
+            long external = System.nanoTime();
+            if (silent != null) silent.close(); client.requestShutdown(); release.countDown();
+            Stage0SamplingSupport.joinGroup(group, 3500); server.close(); client.requestShutdown();
+            observation.put("external_cleanup_start_ns", external);
+            observation.put("external_cleanup_ms", Stage0SamplingSupport.ms(System.nanoTime() - external));
+            observation.put("workers_after_external_cleanup", Stage0SamplingSupport.live(group));
+            Assert.assertTrue("fixture cleanup quiet", Stage0SamplingSupport.live(group).isEmpty());
+            Stage0SamplingSupport.json(root.resolve("observation.json"), observation);
+            Stage0SamplingSupport.index(root);
+        } finally {
+            if (silent != null) silent.close(); if (client != null) client.requestShutdown(); release.countDown(); server.close();
+            Stage0SamplingSupport.joinGroup(group, 3500);
+        }
+    }
+    private void awaitStack(Thread worker, String method, int line) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        do {
+            for (StackTraceElement element : worker.getStackTrace())
+                if (element.getMethodName().equals(method) && (line < 0 || element.getLineNumber() == line)) return;
+            Thread.sleep(2);
+        } while (System.nanoTime() < deadline);
+        Assert.fail("normal setup did not reach selected lifecycle wait");
+    }
+    private static final class BareServer extends AbstractHFXServer {
+        @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocate(4); }
+        @Override protected WriteFileCall createWriteFileCall(java.util.concurrent.LinkedBlockingDeque<ByteBuffer> pool, int rails) { throw new AssertionError(); }
+        @Override protected ReadFileCall createReadFileCall(java.util.concurrent.LinkedBlockingDeque<ByteBuffer> pool, List<RemoteFile> files,
+                Directory here, Directory there, int rails) { throw new AssertionError(); }
+    }
+    private static final class Client extends HFXClient {
+        final CountDownLatch reached, release;
+        final boolean dataHello, normal;
+        Client(int port, CountDownLatch reached, CountDownLatch release, boolean dataHello, boolean normal) {
+            super("127.0.0.1", port, "sampling-home"); this.reached = reached; this.release = release;
+            this.dataHello = dataHello; this.normal = normal; setClientCapabilities(0); setRequestedAdbStreams(1);
+        }
+        @Override public ByteBuffer createBuffer(int size) {
+            if (!normal && !dataHello) {
+                reached.countDown();
+                try { Assert.assertTrue(release.await(10, TimeUnit.SECONDS)); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return null; }
+            }
+            return ByteBuffer.allocate(4);
+        }
+        @Override public long getAvailableMemoryMB() { return 64; }
+        @Override protected boolean deleteLocalFile(String path) { throw new AssertionError(); }
+        @Override protected boolean mkdir(String parent, String child) { throw new AssertionError(); }
+        @Override protected List<RemoteFile> listFiles(String path) { throw new AssertionError(); }
+        @Override protected WriteFileCall createWriteFileCall(java.util.concurrent.LinkedBlockingDeque<ByteBuffer> pool, int rails) { throw new AssertionError(); }
+        @Override protected ReadFileCall createReadFileCall(java.util.concurrent.LinkedBlockingDeque<ByteBuffer> pool, List<RemoteFile> files,
+                Directory here, Directory there, int rails) { throw new AssertionError(); }
+    }
+}
