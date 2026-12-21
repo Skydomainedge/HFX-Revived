@@ -140,4 +140,18 @@
     <string name="controller_channel_ip">制御チャネルIP</string>
     <string name="any_connectable_network_card_ip">接続可能な任意のネットワークカードIP</string>
     <string name="home_dir">ホームディレクトリ</string>
+    <string name="engine_notif_channel_name">ファイル転送エンジン</string>
+    <string name="engine_notif_channel_desc">バックグラウンドのマルチレールファイル転送サービスの状態</string>
+    <string name="engine_notif_waiting">サーバー稼働中 · PC の接続を待機中</string>
+    <string name="engine_notif_connecting">マルチレールチャネルを確立中…</string>
+    <string name="engine_notif_connected">接続済み · 転送準備完了</string>
+    <string name="engine_notif_transferring">ファイルを転送中…</string>
+    <string name="scan_qr_pair">QR コードをスキャンして PC とペアリング</string>
+    <string name="qr_scan_hint">PC の通知に表示された QR コードを枠内に合わせてください</string>
+    <string name="qr_scan_recognized_title">認識済み：%1$s</string>
+    <string name="qr_scan_recognized_subtitle">ペアリングして接続中…</string>
+    <string name="qr_scan_pair_succeeded">ペアリング・接続完了：%1$s</string>
+    <string name="qr_scan_pair_failed">ペアリング失敗：%1$s</string>
+    <string name="qr_scan_invalid_code">HybridFileXfer のペアリング用 QR コードではありません</string>
+    <string name="qr_scan_camera_permission_needed">QR コードのスキャンにはカメラの権限が必要です</string>
 </resources>

@@ -139,4 +139,18 @@
     <string name="controller_channel_ip">제어 채널 IP</string>
     <string name="any_connectable_network_card_ip">연결 가능한 모든 네트워크 카드 IP</string>
     <string name="home_dir">홈 디렉토리</string>
+    <string name="engine_notif_channel_name">파일 전송 엔진</string>
+    <string name="engine_notif_channel_desc">백그라운드 멀티레일 파일 전송 서비스 상태</string>
+    <string name="engine_notif_waiting">서버 실행 중 · PC 연결 대기 중</string>
+    <string name="engine_notif_connecting">멀티레일 채널 연결 중…</string>
+    <string name="engine_notif_connected">연결됨 · 전송 준비 완료</string>
+    <string name="engine_notif_transferring">파일 전송 중…</string>
+    <string name="scan_qr_pair">QR 코드를 스캔하여 PC와 페어링</string>
+    <string name="qr_scan_hint">PC 알림의 QR 코드를 프레임 안에 맞추세요</string>
+    <string name="qr_scan_recognized_title">인식됨: %1$s</string>
+    <string name="qr_scan_recognized_subtitle">페어링 및 연결 중…</string>
+    <string name="qr_scan_pair_succeeded">페어링 및 연결 완료: %1$s</string>
+    <string name="qr_scan_pair_failed">페어링 실패: %1$s</string>
+    <string name="qr_scan_invalid_code">HybridFileXfer 페어링용 QR 코드가 아닙니다</string>
+    <string name="qr_scan_camera_permission_needed">QR 코드를 스캔하려면 카메라 권한이 필요합니다</string>
 </resources>
