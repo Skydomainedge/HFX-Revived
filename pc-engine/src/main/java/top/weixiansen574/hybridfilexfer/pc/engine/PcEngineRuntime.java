@@ -914,7 +914,8 @@ public class PcEngineRuntime implements AutoCloseable {
             for (int attemptIdx = 0; attemptIdx < maxAttempts; attemptIdx++) {
                 boolean excludeAdbRail = (attemptIdx == 1);
 
-                client = new JdkHFXClient(serverAddress, port, resolvedHomeDir, subnetBindResolver);
+                client = new JdkHFXClient(serverAddress, port, resolvedHomeDir, subnetBindResolver,
+                        new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider());
                 client.setClientId(this.deviceId);
                 client.setUsbAdbPolicyEnabled(contractEngine.isUsbAdbEnabledByPolicy());
                 client.setLocalQuickPathsProvider(contractEngine::computeLocalQuickPathsForPeerExport);

@@ -12,6 +12,8 @@ import java.util.concurrent.LinkedBlockingDeque;
 import top.weixiansen574.async.BackstageTask;
 import top.weixiansen574.hybridfilexfer.NativeMemory;
 import top.weixiansen574.hybridfilexfer.aidl.IIOService;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.hybridfilexfer.core.AbstractHFXServer;
 import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
 import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
@@ -31,6 +33,11 @@ public class HFXServer extends AbstractHFXServer {
     protected final IIOService ioService;
 
     public HFXServer(IIOService ioService) {
+        this(ioService, new NioTransportProvider());
+    }
+
+    public HFXServer(IIOService ioService, TransportProvider transportProvider) {
+        super(transportProvider);
         this.ioService = ioService;
     }
 

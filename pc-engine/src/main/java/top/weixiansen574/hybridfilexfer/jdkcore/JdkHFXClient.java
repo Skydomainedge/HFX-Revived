@@ -6,6 +6,8 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingDeque;
 
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.hybridfilexfer.core.HFXClient;
 import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
 import top.weixiansen574.hybridfilexfer.core.Utils;
@@ -32,7 +34,12 @@ public class JdkHFXClient extends HFXClient {
 
     public JdkHFXClient(String serverControllerAddress, int serverPort, String homeDir,
                         SubnetBindResolver subnetBindResolver) {
-        super(serverControllerAddress, serverPort, homeDir);
+        this(serverControllerAddress, serverPort, homeDir, subnetBindResolver, new NioTransportProvider());
+    }
+
+    public JdkHFXClient(String serverControllerAddress, int serverPort, String homeDir,
+                        SubnetBindResolver subnetBindResolver, TransportProvider transportProvider) {
+        super(serverControllerAddress, serverPort, homeDir, transportProvider);
         this.subnetBindResolver = subnetBindResolver;
     }
 

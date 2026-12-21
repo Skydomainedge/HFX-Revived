@@ -844,7 +844,8 @@ public class HfxEngineService extends Service {
         public AbstractHFXServer acquireServer(int ioMode) throws Exception {
             boolean useShizuku = ioMode != 0;
             top.weixiansen574.hybridfilexfer.aidl.IIOService ioService = bindIoServiceSync(useShizuku);
-            return new HFXServer(ioService);
+            return new HFXServer(ioService,
+                    new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider());
         }
 
         @Override

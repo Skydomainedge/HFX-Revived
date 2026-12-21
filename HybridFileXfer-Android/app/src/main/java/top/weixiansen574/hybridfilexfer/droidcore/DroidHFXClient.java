@@ -9,6 +9,7 @@ import java.util.concurrent.LinkedBlockingDeque;
 
 import top.weixiansen574.hybridfilexfer.NativeMemory;
 import top.weixiansen574.hybridfilexfer.aidl.IIOService;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.HFXClient;
 import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
 import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
@@ -21,7 +22,7 @@ public class DroidHFXClient extends HFXClient {
 
     public DroidHFXClient(String serverControllerAddress, int serverPort, String homeDir,
                           IIOService iioService, Context context) {
-        super(serverControllerAddress, serverPort, homeDir);
+        super(serverControllerAddress, serverPort, homeDir, new NioTransportProvider());
         this.iioService = iioService;
         this.context = context;
     }
