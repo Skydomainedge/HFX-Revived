@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import top.weixiansen574.hybridfilexfer.core.bean.Directory;
@@ -52,6 +53,20 @@ public abstract class AbstractHFXServer extends HFXService {
     protected SessionAuthProvider authProvider = SessionAuthProvider.NO_AUTH;
     private volatile List<ServerNetInterface> activeRails = Collections.emptyList();
     private final AtomicBoolean peerLoopExitNotified = new AtomicBoolean(false);
+    private final Object serverLifecycleLock = new Object();
+    private ServerRun serverRun;
+
+    /** Owns accepted sockets until the entire handshake is atomically published. */
+    private static final class ServerRun {
+        final Thread worker = Thread.currentThread();
+        final Set<SocketChannel> pending = new HashSet<>();
+        ServerSocketChannel listener;
+        boolean cancelled;
+        boolean finished;
+        boolean closing;
+        boolean closeComplete;
+        boolean published;
+    }
 
     public void setAuthProvider(SessionAuthProvider authProvider) {
         this.authProvider = authProvider != null ? authProvider : SessionAuthProvider.NO_AUTH;
@@ -123,16 +138,57 @@ public abstract class AbstractHFXServer extends HFXService {
         if (interfaceList == null || interfaceList.isEmpty()) {
             throw new IllegalArgumentException("interfaceList must not be empty");
         }
-        ServerSocketChannel ssc;
+        final ServerRun run = new ServerRun();
+        synchronized (serverLifecycleLock) {
+            if (serverRun != null) {
+                throw new IOException("Server is already running or shutting down");
+            }
+            serverRun = run;
+        }
+        try {
+            startServerRun(run, port, interfaceList, localBufferCount, remoteBufferCount, callback);
+        } finally {
+            if (!run.published) {
+                closeQuietly(run.listener);
+                closePendingSockets(run);
+            }
+            synchronized (serverLifecycleLock) {
+                run.finished = true;
+                if ((run.closeComplete || (!run.published && !run.closing)) && serverRun == run) {
+                    if (run.closeComplete) {
+                        freeBuffers();
+                    }
+                    serverRun = null;
+                }
+                serverLifecycleLock.notifyAll();
+            }
+        }
+    }
+
+    private void startServerRun(ServerRun run, int port, List<ServerNetInterface> interfaceList,
+                                int localBufferCount, int remoteBufferCount,
+                                ServerHandshakeCallback callback) throws IOException {
+        ServerSocketChannel ssc = null;
         try {
             ssc = ServerSocketChannel.open();
+            synchronized (serverLifecycleLock) {
+                if (run.cancelled) {
+                    closeQuietly(ssc);
+                    throw new IOException("Server startup cancelled");
+                }
+                run.listener = ssc;
+                this.serverSocketChannel = ssc;
+            }
             SocketTuner.tuneServerSocket(ssc);
             ssc.bind(new InetSocketAddress(port));
         } catch (IOException e) {
+            closeQuietly(ssc);
+            synchronized (serverLifecycleLock) {
+                run.cancelled = true;
+            }
             callback.onBindFailed(port);
             return;
         }
-        this.serverSocketChannel = ssc;
         this.activeRails = Collections.unmodifiableList(new ArrayList<>(interfaceList));
         callback.onServerStarted();
 
@@ -142,6 +198,7 @@ public abstract class AbstractHFXServer extends HFXService {
             List<TransferConnection> dataConns = null;
             boolean committed = false;
             try {
+                ownPendingSocket(ssc, controlSocket);
                 SocketTuner.tune(controlSocket);
                 ctrl = new DataByteChannel(controlSocket);
                 byte[] magic = new byte[4];
@@ -300,10 +357,15 @@ public abstract class AbstractHFXServer extends HFXService {
 
                 this.remoteFileSystem = ctrl.readInt();
                 this.remoteHomeDir = ctrl.readUTF();
-                this.ctChannel = ctrl;
-                this.connections = dataConns;
-                this.degradedRails = Collections.unmodifiableList(new ArrayList<>(degradedList));
-                this.peerLoopExitNotified.set(false);
+                synchronized (serverLifecycleLock) {
+                    requireRunning(run);
+                    this.ctChannel = ctrl;
+                    this.connections = dataConns;
+                    this.degradedRails = Collections.unmodifiableList(new ArrayList<>(degradedList));
+                    this.peerLoopExitNotified.set(false);
+                    run.pending.clear();
+                    run.published = true;
+                }
                 for (DegradedRailRecord d : degradedList) {
                     callback.onRailDegraded(d.railId, d.name, d.railType, d.reasonCode, d.detail);
                 }
@@ -316,9 +378,13 @@ public abstract class AbstractHFXServer extends HFXService {
                 }
             } finally {
                 if (!committed) {
+                    synchronized (serverLifecycleLock) {
+                        run.published = false;
+                    }
                     closeConnections(dataConns);
                     closeQuietly(ctrl);
                     closeQuietly(controlSocket);
+                    closePendingSockets(run);
                     freeBuffers();
                     this.ctChannel = null;
                     this.connections = Collections.emptyList();
@@ -525,6 +591,7 @@ public abstract class AbstractHFXServer extends HFXService {
                 controlSocket.register(selector, SelectionKey.OP_READ);
 
                 while (accepted < totalStreams) {
+                    requireOpenListener(ssc);
                     long remaining = deadline - System.currentTimeMillis();
                     if (remaining <= 0) {
                         callback.onAcceptFailed("timeout");
@@ -558,6 +625,7 @@ public abstract class AbstractHFXServer extends HFXService {
                             }
                             boolean socketHandedOff = false;
                             try {
+                                ownPendingSocket(ssc, dataSc);
                                 DataChannelHandshake.DataHello hello =
                                         DataChannelHandshake.readClientHelloWithTimeout(
                                                 dataSc, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
@@ -594,6 +662,7 @@ public abstract class AbstractHFXServer extends HFXService {
                             } finally {
                                 if (!socketHandedOff) {
                                     closeQuietly(dataSc);
+                                    forgetPendingSocket(ssc, dataSc);
                                 }
                             }
                         }
@@ -694,6 +763,7 @@ public abstract class AbstractHFXServer extends HFXService {
                 controlSocket.register(selector, SelectionKey.OP_READ);
 
                 while (accepted < totalStreams) {
+                    requireOpenListener(ssc);
                     long remaining = deadline - System.currentTimeMillis();
                     if (remaining <= 0) {
                         callback.onAcceptFailed("timeout");
@@ -739,6 +809,7 @@ public abstract class AbstractHFXServer extends HFXService {
                             }
                             boolean socketHandedOff = false;
                             try {
+                                ownPendingSocket(ssc, dataSc);
                                 DataChannelHandshake.DataHello hello =
                                         DataChannelHandshake.readClientHelloWithTimeout(
                                                 dataSc, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
@@ -775,6 +846,7 @@ public abstract class AbstractHFXServer extends HFXService {
                             } finally {
                                 if (!socketHandedOff) {
                                     closeQuietly(dataSc);
+                                    forgetPendingSocket(ssc, dataSc);
                                 }
                             }
                         }
@@ -862,9 +934,66 @@ public abstract class AbstractHFXServer extends HFXService {
         }
     }
 
+    private void requireRunning(ServerRun run) throws IOException {
+        if (serverRun != run || run.cancelled) {
+            throw new IOException("Server handshake cancelled");
+        }
+    }
+
+    private static void requireOpenListener(ServerSocketChannel listener) throws IOException {
+        if (!listener.isOpen()) {
+            throw new IOException("Server handshake cancelled");
+        }
+    }
+
+    private void ownPendingSocket(ServerSocketChannel listener, SocketChannel socket) throws IOException {
+        synchronized (serverLifecycleLock) {
+            try {
+                ServerRun run = serverRun;
+                if (run == null || run.listener != listener) {
+                    throw new IOException("Server generation no longer owns listener");
+                }
+                requireRunning(run);
+                run.pending.add(socket);
+            } catch (IOException e) {
+                closeQuietly(socket);
+                throw e;
+            }
+        }
+    }
+
+    private void forgetPendingSocket(ServerSocketChannel listener, SocketChannel socket) {
+        synchronized (serverLifecycleLock) {
+            if (serverRun != null && serverRun.listener == listener) {
+                serverRun.pending.remove(socket);
+            }
+        }
+    }
+
+    private void closePendingSockets(ServerRun run) {
+        List<SocketChannel> sockets;
+        synchronized (serverLifecycleLock) {
+            sockets = new ArrayList<>(run.pending);
+            run.pending.clear();
+        }
+        for (SocketChannel socket : sockets) {
+            closeQuietly(socket);
+        }
+    }
+
     public void closeServerSocket() {
         stopControlLoop();
-        closeQuietly(serverSocketChannel);
+        ServerRun run;
+        synchronized (serverLifecycleLock) {
+            run = serverRun;
+            if (run != null) {
+                run.cancelled = true;
+                closeQuietly(run.listener);
+            }
+        }
+        if (run != null) {
+            closePendingSockets(run);
+        }
     }
 
     public boolean sendFilesToRemote(final List<RemoteFile> files, final Directory localDir, final Directory remoteDir,
@@ -964,22 +1093,58 @@ public abstract class AbstractHFXServer extends HFXService {
                 }
             }, DEFAULT_SHUTDOWN_LOCK_TIMEOUT_MS);
         }
-        stopControlLoop();
-        closeConnections(connections);
-        closeQuietly(ctChannel);
-        closeQuietly(serverSocketChannel);
-        awaitTransferThreadsQuietly(1000L);
-        freeBuffers();
+        close();
     }
 
     public void close() {
-        cancelActiveTransfer();
-        stopControlLoop();
-        closeConnections(connections);
-        closeQuietly(ctChannel);
-        closeQuietly(serverSocketChannel);
-        awaitTransferThreadsQuietly(1000L);
-        freeBuffers();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3500L);
+        ServerRun run;
+        synchronized (serverLifecycleLock) {
+            run = serverRun;
+            if (run == null) {
+                // Adapters may own service resources without having called startServer.
+                run = new ServerRun();
+                run.listener = serverSocketChannel;
+                run.finished = true;
+                serverRun = run;
+            }
+            if (run.closing) {
+                return;
+            }
+            run.cancelled = true;
+            run.closing = true;
+        }
+        try {
+            // Close I/O first: neither a peer nor an interrupt is needed to release reads.
+            closeQuietly(run.listener);
+            closePendingSockets(run);
+            cancelActiveTransfer();
+            stopControlLoop();
+            closeConnections(connections);
+            closeQuietly(ctChannel);
+            awaitTransferThreadsQuietly(1000L);
+            if (run.worker != Thread.currentThread()) {
+                synchronized (serverLifecycleLock) {
+                    long remaining;
+                    while (!run.finished && (remaining = deadline - System.nanoTime()) > 0) {
+                        try {
+                            TimeUnit.NANOSECONDS.timedWait(serverLifecycleLock, remaining);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+            }
+        } finally {
+            synchronized (serverLifecycleLock) {
+                run.closeComplete = true;
+                if (run.finished && serverRun == run) {
+                    freeBuffers();
+                    serverRun = null;
+                }
+            }
+        }
     }
 
     protected abstract ByteBuffer createBuffer(int size);
