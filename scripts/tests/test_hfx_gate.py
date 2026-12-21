@@ -21,19 +21,28 @@ class GateTests(unittest.TestCase):
         for folder in ("scripts", "core", "gradle"):
             (self.repo / folder).mkdir()
         (self.repo / "scripts/gate-policy.properties").write_text(
-            "core.release=8\nandroid.minSdk=24\nandroid.targetSdk=34\nandroid.compileSdk=36\n", encoding="utf-8")
+            "core.release=17\nandroid.minSdk=34\nandroid.targetSdk=34\nandroid.compileSdk=37\n", encoding="utf-8")
         (self.repo / "core/build.gradle.kts").write_text(
-            "sourceCompatibility = JavaVersion.VERSION_1_8\n"
-            "targetCompatibility = JavaVersion.VERSION_1_8\noptions.release.set(8)\n", encoding="utf-8")
+            "sourceCompatibility = JavaVersion.VERSION_17\n"
+            "targetCompatibility = JavaVersion.VERSION_17\noptions.release.set(17)\n", encoding="utf-8")
         (self.repo / "gradle/libs.versions.toml").write_text(
-            'minSdk = "24"\ntargetSdk = "34"\ncompileSdk = "36"\n', encoding="utf-8")
+            'minSdk = "34"\ntargetSdk = "34"\ncompileSdk = "37"\n', encoding="utf-8")
 
     def test_current_policy_rejects_unapproved_java_and_sdk_changes(self):
         values = gate.policy(self.repo)
         self.assertEqual(gate.config_errors(self.repo, values), [])
-        (self.repo / "core/build.gradle.kts").write_text("options.release.set(17)\n", encoding="utf-8")
+        (self.repo / "core/build.gradle.kts").write_text("options.release.set(8)\n", encoding="utf-8")
         (self.repo / "gradle/libs.versions.toml").write_text('targetSdk = "35"\n', encoding="utf-8")
         self.assertEqual(len(gate.config_errors(self.repo, values)), 6)
+
+    def test_java17_requires_release_api_fence_beyond_source_and_target(self):
+        path = self.repo / "core/build.gradle.kts"
+        original = path.read_text(encoding="utf-8")
+        for declaration in ("", "options.release.set(21)\n"):
+            with self.subTest(declaration=declaration):
+                path.write_text(original.replace("options.release.set(17)\n", declaration), encoding="utf-8")
+                self.assertEqual(gate.config_errors(self.repo, gate.policy(self.repo)),
+                                 ["core options.release must match policy 17"])
 
     def test_approved_policy_migration_keeps_bytecode_and_platform_guards(self):
         folder = self.repo / "core/build/classes/java/main"
@@ -44,9 +53,24 @@ class GateTests(unittest.TestCase):
         self.assertTrue(gate.bytecode_errors(self.repo, 17))
         path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 61) + b"java/time/Instant")
         self.assertEqual(gate.bytecode_errors(self.repo, 17), [])
+        path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 62))
+        self.assertTrue(gate.bytecode_errors(self.repo, 17))
         for token in (b"android/app/Service", b"java/io/PrintStream", b"javax/swing/JFrame", b"java/awt/Frame"):
             path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 61) + token)
             self.assertTrue(gate.bytecode_errors(self.repo, 17))
+
+    def test_bytecode_cli_is_red_for_missing_old_and_newer_output(self):
+        folder = self.repo / "core/build/classes/java/main"
+        folder.mkdir(parents=True)
+        path = folder / "Example.class"
+        for major in (None, 52, 62):
+            with self.subTest(major=major):
+                if major is not None:
+                    path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, major))
+                output = io.StringIO()
+                with patch.object(gate, "ROOT", self.repo), contextlib.redirect_stdout(output):
+                    self.assertEqual(gate.main(["--repo", str(self.repo), "--check-bytecode"]), 1)
+                self.assertFalse(json.loads(output.getvalue())["gates"]["core_bytecode"]["ok"])
 
     def test_task_missing_skipped_and_failed_do_not_pass(self):
         tasks = [":core:test", ":android:lintDebug", ":android:assembleDebug", ":pc-shell:test"]
