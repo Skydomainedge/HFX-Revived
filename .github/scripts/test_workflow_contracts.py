@@ -338,7 +338,17 @@ class WorkflowContracts(unittest.TestCase):
         self.check_execution_guard("_reusable-verify.yml", "persist-credentials: false", "persist-credentials: true", "persist-credentials")
 
     def test_sdk_at_execution_site(self):
-        self.check_execution_guard("_reusable-verify.yml", "platforms;android-36", "platforms;android-35", "SDK packages")
+        for invalid in ("platforms;android-36", "platforms;android-37"):
+            with self.subTest(package=invalid):
+                self.check_execution_guard("_reusable-verify.yml", "platforms;android-37.0", invalid, "SDK packages")
+
+    def test_current_sdk_packages_at_execution_sites(self):
+        for filename in ("_reusable-verify.yml", "_reusable-package.yml"):
+            with self.subTest(workflow=filename), contextlib.redirect_stdout(io.StringIO()):
+                governance.errors.clear()
+                governance.check_workflow_timeouts_credentials_and_sdk(
+                    self.root / ".github/workflows" / filename, self.workflows[filename].splitlines())
+                self.assertEqual(governance.errors, [])
 
     def run_bash(self, script, values):
         bash = shutil.which("bash")

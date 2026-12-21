@@ -256,7 +256,9 @@ def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> N
             return
         versions[key] = match.group(1)
     sdk = versions["compileSdk"]
-    expected = {"platform-tools", f"platforms;android-{sdk}", f"build-tools;{sdk}.0.0",
+    # API 37's base platform package is named android-37.0 by the SDK repository.
+    platform = "37.0" if sdk == "37" else sdk
+    expected = {"platform-tools", f"platforms;android-{platform}", f"build-tools;{sdk}.0.0",
                 f"ndk;{versions['ndk']}", f"cmake;{versions['cmake']}"}
     android_steps = 0
     for _, step in blocks(r"^      - (.+)$", jobs):
