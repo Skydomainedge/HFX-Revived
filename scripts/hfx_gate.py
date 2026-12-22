@@ -37,7 +37,7 @@ def policy(repo: Path) -> dict[str, int]:
             values[key] = int(value)
     if set(values) != {"core.release", "pc.release", "android.minSdk", "android.targetSdk", "android.compileSdk"}:
         raise ValueError("Incomplete or unknown gate policy")
-    if min(values["core.release"], values["pc.release"]) < 8 or not 1 <= values["android.minSdk"] <= values["android.targetSdk"] <= values["android.compileSdk"]:
+    if values["core.release"] < 17 or values["pc.release"] < 21 or not 1 <= values["android.minSdk"] <= values["android.targetSdk"] <= values["android.compileSdk"]:
         raise ValueError("Invalid release or SDK policy")
     return values
 
@@ -50,7 +50,7 @@ def config_errors(repo: Path, values: dict[str, int]) -> list[str]:
         declarations = re.findall(r"options\.release\.set\((\d+)\)", build)
         if declarations != [str(release)]:
             errors.append(f"{module} options.release must match policy {release}")
-        version = "1_8" if release == 8 else str(release)
+        version = str(release)
         for name in ("sourceCompatibility", "targetCompatibility"):
             if re.findall(rf"{name}\s*=\s*JavaVersion\.VERSION_(\w+)", build) != [version]:
                 errors.append(f"{module} {name} must match policy {release}")
@@ -65,14 +65,15 @@ def config_errors(repo: Path, values: dict[str, int]) -> list[str]:
 
 
 def bytecode_errors(repo: Path, release: int, module: str = "core") -> list[str]:
+    minimum = 17 if module == "core" else 21
+    if release < minimum:
+        return [f"{module} requires Java {minimum} or later"]
     files = sorted((repo / module / "build/classes/java/main").rglob("*.class"))
     if not files:
         return [f"No compiled {module} classes"]
     errors = []
     # Preserve core's platform/API fence; PC layering is also checked by its existing architecture tests.
     forbidden = [b"android/", b"java/awt/", b"javax/swing/", b"java/io/PrintStream"] if module == "core" else []
-    if module == "core" and release <= 8:
-        forbidden.append(b"java/time/")
     for path in files:
         raw = path.read_bytes()
         if len(raw) < 8 or raw[:4] != b"\xca\xfe\xba\xbe" or struct.unpack(">H", raw[6:8])[0] != release + 44:

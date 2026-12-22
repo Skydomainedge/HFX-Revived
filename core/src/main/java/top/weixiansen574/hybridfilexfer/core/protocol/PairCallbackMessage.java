@@ -6,7 +6,7 @@ import java.util.List;
 /**
  * Shared JSON request/response wire payloads for {@code POST /hfx/pair}.
  *
- * <p>Pure Java 8 POJOs shared by PC {@code PairingServer} and Android {@code PairClient}.</p>
+ * <p>Pure Java POJOs shared by PC {@code PairingServer} and Android {@code PairClient}.</p>
  */
 public final class PairCallbackMessage {
     private PairCallbackMessage() {

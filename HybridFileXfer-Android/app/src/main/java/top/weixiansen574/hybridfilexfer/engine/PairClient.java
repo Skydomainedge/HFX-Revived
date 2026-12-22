@@ -27,7 +27,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.PairUriCodec;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 
 /**
- * Pure-Java 8 mobile pairing client (zero {@code android.*} / UI references; fully JVM testable).
+ * Pure-Java mobile pairing client (zero {@code android.*} / UI references; fully JVM testable).
  *
  * <p>Decodes {@code hfx://pair?...} via {@link PairUriCodec}, concurrently probes every candidate
  * PC USB/LAN IP with a signed {@code POST /hfx/pair} callback (2s timeout), and automatically

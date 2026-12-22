@@ -1,8 +1,7 @@
 package top.weixiansen574.hybridfilexfer.core.protocol;
 
 /**
- * Pure Java 8 / Android API 24+ compatible RFC 4648 Base64URL encoder/decoder
- * without padding (avoids {@code java.util.Base64}, which requires Android API 26).
+ * Pure Java RFC 4648 Base64URL encoder/decoder without padding.
  */
 public final class Base64Url {
     private static final char[] ENCODE_TABLE =

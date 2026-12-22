@@ -14,7 +14,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.SessionAuthProvider;
 /**
  * Headless store for trusted PCs paired with this Android device.
  *
- * <p>Pure Java 8 (zero {@code android.*} references) backed by a pluggable
+ * <p>Pure Java (zero {@code android.*} references) backed by a pluggable
  * {@link PersistenceBackend} (SQLite {@code ConfigDB.trusted_pcs} on Android, or in-memory in JVM
  * unit tests). Implements {@link SessionAuthProvider} so {@code AbstractHFXServer} validates
  * incoming PC {@code HFXC} HMAC handshakes seamlessly while keeping unpaired legacy {@code -c adb}

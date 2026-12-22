@@ -154,12 +154,13 @@ public class IpcContractAndArchitectureTest {
     }
 
     @Test
-    public void testCoreBytecodeIsJava8AndZeroUiOrSystemOutDependencies() throws Exception {
+    public void testCoreBytecodeMatchesPolicyAndZeroUiOrSystemOutDependencies() throws Exception {
         Properties policy = new Properties();
         try (FileInputStream input = new FileInputStream(new File("../scripts/gate-policy.properties"))) {
             policy.load(input);
         }
         int release = Integer.parseInt(policy.getProperty("core.release"));
+        assertTrue(":core requires Java 17 or later", release >= 17);
         URL location = HFXService.class.getProtectionDomain().getCodeSource().getLocation();
         assertNotNull(location);
         File classesRoot = new File(location.toURI());
@@ -189,10 +190,6 @@ public class IpcContractAndArchitectureTest {
                     content.contains("Ljava/awt/"));
             assertFalse(":core must NOT use System.out / PrintStream: " + cf.getName(),
                     content.contains("Ljava/io/PrintStream;"));
-            if (release <= 8) {
-                assertFalse(":core must NOT reference java.time.* under Java 8 policy: " + cf.getName(),
-                        content.contains("Ljava/time/"));
-            }
         }
     }
 

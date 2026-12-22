@@ -5,7 +5,7 @@ Chains deterministic local verification in one command with self-healing FIX hin
   1. Preflight hygiene (EOL/BOM/whitespace diff)
   2. Unified format & governance (`check_format_and_governance.py --working-tree`)
   3. Targeted (--mode fast) or Full (--mode full) Gradle test & packaging + JUnit XML summary
-  4. Built-in `:core` Java 8 bytecode (`major 52`, zero java.time/UI/PrintStream) scanner
+  4. Repository core bytecode and platform checks
   5. Built-in Shadow JAR single-SLF4J-2.0.7 provider gate
   6. APK 16 KB ELF (`verify_apk_16kb.py`) + License (`verify_m0a_licenses.py`) gates
   7. `.NET 8` Launcher build (-warnaserror) + `dotnet format` + `--verify-job-object`/`--verify-toast-xml`
@@ -21,7 +21,6 @@ import ast
 import json
 import os
 import re
-import struct
 import subprocess
 import sys
 import time
@@ -47,15 +46,6 @@ V5_ROOT = WORKSPACE_ROOT / "v5_planning"
 REPO_ROOT = WORKSPACE_ROOT if (WORKSPACE_ROOT / "settings.gradle.kts").is_file() else WORKSPACE_ROOT / "HybridFileXfer"
 VERIFY_LOG_DIR = V5_ROOT / "evidence" / "verify_logs"
 
-FORBIDDEN_CORE_REFS = (
-    b"java/time/",
-    b"android/",
-    b"java/awt/",
-    b"javax/swing/",
-    b"java/io/PrintStream",
-)
-
-
 def run_cmd(
     cmd: list[str],
     cwd: Path,
@@ -76,46 +66,23 @@ def run_cmd(
 
 
 def verify_core_bytecode(repo: Path) -> tuple[bool, dict[str, Any]]:
-    classes_dir = repo / "core" / "build" / "classes" / "java" / "main"
-    if not classes_dir.is_dir():
-        return False, {
-            "error": "CORE_CLASSES_MISSING",
-            "detail": f"Directory not found: {classes_dir}",
-            "fix": "Run `:core:compileJava` before bytecode check.",
-        }
-    class_files = sorted(classes_dir.rglob("*.class"))
-    if not class_files:
-        return False, {
-            "error": "CORE_CLASSES_EMPTY",
-            "detail": "Zero .class files under core/build/classes/java/main",
-            "fix": "Run `:core:compileJava`.",
-        }
-    bad_major: list[str] = []
-    forbidden_hits: list[str] = []
-    for cf in class_files:
-        raw = cf.read_bytes()
-        if len(raw) < 8 or raw[:4] != b"\xca\xfe\xba\xbe":
-            bad_major.append(f"{cf.name}:invalid-magic")
-            continue
-        _minor, major = struct.unpack(">HH", raw[4:8])
-        rel = cf.relative_to(classes_dir).as_posix()
-        if major != 52:
-            bad_major.append(f"{rel}:major={major}")
-        for pat in FORBIDDEN_CORE_REFS:
-            if pat in raw:
-                forbidden_hits.append(f"{rel}:{pat.decode('ascii')}")
-    ok = not bad_major and not forbidden_hits
-    info: dict[str, Any] = {
-        "class_count": len(class_files),
-        "bad_major": bad_major[:10],
-        "forbidden_refs": forbidden_hits[:10],
-    }
+    """Use the selected repository's policy, Gradle checks and class scanner."""
+    repo = repo.resolve()
+    command = [sys.executable, "-B", str(repo / "scripts/hfx_gate.py"),
+               "--repo", str(repo), "--check-bytecode", "--modules", "core"]
+    try:
+        result = run_cmd(command, repo)
+        report = json.loads(result.stdout)
+        gates = report["gates"]
+        ok = (result.returncode == 0 and report["ok"] is True
+              and gates["configuration"]["ok"] is True and gates["core_bytecode"]["ok"] is True
+              and gates["configuration"]["policy"]["core.release"] >= 17)
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        return False, {"error": str(exc), "fix": "Check the selected repository's scripts/hfx_gate.py and policy."}
+    detail = {"exit": result.returncode, "gates": gates}
     if not ok:
-        info["fix"] = (
-            "Ensure `:core` compiles with `options.release = 8` (major 52) and remove any "
-            "java.time / Android / Swing / AWT / PrintStream reference."
-        )
-    return ok, info
+        detail["fix"] = "Check core.release (minimum 17), Gradle declarations and compiled core classes."
+    return ok, detail
 
 
 def verify_shadow_slf4j(repo: Path) -> tuple[bool, dict[str, Any]]:
@@ -569,10 +536,10 @@ def main() -> int:
             fix="Inspect failing class/method above and rerun targeted `hfx_verify.py --mode fast --tests <Class>`.",
         )
 
-        # 4. Core Java 8 major 52 & forbidden dependency bytecode gate
+        # 4. Core release policy and platform dependencies
         if args.mode == "full" or "core" in target_mods:
             c_ok, c_info = verify_core_bytecode(repo)
-            record("core_bytecode_major52", c_ok, c_info, fix=str(c_info.get("fix", "")))
+            record("core_bytecode", c_ok, c_info, fix=str(c_info.get("fix", "")))
 
         # 5. Shadow JAR SLF4J gate
         if args.mode == "full" or "pc-engine" in target_mods or "pc-shell" in target_mods:
@@ -720,8 +687,8 @@ def main() -> int:
             if gname == "gradle" and isinstance(gval["detail"], dict):
                 t = gval["detail"].get("junit_totals") or {}
                 brief = f" tests={t.get('passed',0)}/{t.get('tests',0)} fail={t.get('failed',0)} err={t.get('errors',0)}"
-            elif gname == "core_bytecode_major52" and isinstance(gval["detail"], dict):
-                brief = f" classes={gval['detail'].get('class_count',0)}"
+            elif gname == "core_bytecode" and isinstance(gval["detail"], dict):
+                brief = f" exit={gval['detail'].get('exit', 'unavailable')}"
             print(f"  [{mark}] {gname}{brief}")
             if not gval["ok"]:
                 if gval.get("fix"):

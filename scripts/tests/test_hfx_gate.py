@@ -101,12 +101,21 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(gate.config_errors(self.repo, gate.policy(self.repo)),
                                  ["core options.release must match policy 17"])
 
+    def test_policy_rejects_downgrades_before_gradle_checks(self):
+        policy = self.repo / "scripts/gate-policy.properties"
+        original = policy.read_text(encoding="utf-8")
+        for key, old, new in (("core", 17, 8), ("core", 17, 16), ("pc", 21, 17)):
+            with self.subTest(key=key, release=new):
+                policy.write_text(original.replace(f"{key}.release={old}", f"{key}.release={new}"), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Invalid release"):
+                    gate.policy(self.repo)
+
     def test_approved_policy_migration_keeps_bytecode_and_platform_guards(self):
         folder = self.repo / "core/build/classes/java/main"
         folder.mkdir(parents=True)
         path = folder / "Example.class"
         path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 52))
-        self.assertEqual(gate.bytecode_errors(self.repo, 8), [])
+        self.assertTrue(gate.bytecode_errors(self.repo, 8))
         self.assertTrue(gate.bytecode_errors(self.repo, 17))
         path.write_bytes(b"\xca\xfe\xba\xbe" + struct.pack(">HH", 0, 61) + b"java/time/Instant")
         self.assertEqual(gate.bytecode_errors(self.repo, 17), [])

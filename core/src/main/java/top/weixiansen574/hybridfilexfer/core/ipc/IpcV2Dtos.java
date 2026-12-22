@@ -8,7 +8,7 @@ import java.util.Map;
 /**
  * Unified additive v2 IPC DTOs shared identically by PC JSON-RPC 2.0 and Android AIDL bridges.
  *
- * <p>Strictly Java 8 POJOs (major 52): zero {@code java.time}, zero UI/Android/PrintStream types.</p>
+ * <p>Java 17 POJOs with no UI/Android/PrintStream types.</p>
  */
 public final class IpcV2Dtos {
     private IpcV2Dtos() {

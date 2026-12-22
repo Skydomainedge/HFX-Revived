@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
- * Pure Java 8 shared v2 IPC contract engine providing 1:1 behavioral parity across
+ * Pure Java shared v2 IPC contract engine providing 1:1 behavioral parity across
  * PC ({@code PcEngineRuntime}) and Android ({@code HfxEngineController}).
  *
  * <p>Owns schema negotiation, monotonic snapshot revisions & session/network epochs,
