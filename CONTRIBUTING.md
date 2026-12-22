@@ -31,7 +31,7 @@
 
 | 模块 | 允许依赖方向 | 强制架构红线（由单测 + CI 双重守卫） |
 |---|---|---|
-| `:core` | 无内部模块依赖 | 强制 Java 8（major 52）；零 `android.*` / `java.awt.*` / `javax.swing.*` / `PrintStream` |
+| `:core` | 无内部模块依赖 | 最低 Java 17（当前 release 17、major 61）；零 `android.*` / `java.awt.*` / `javax.swing.*` / `PrintStream` |
 | `:pc-engine` | 仅 `:core` | 零 `android.*` / `java.awt.*` / `javax.swing.*` / 业务 `PrintStream`；有界关闭零僵尸进程 |
 | `:pc-shell` | 仅 `:pc-engine` | 仅保留 CLI 解析与极薄交互壳 |
 | `:android` (`engine/`) | 仅 `:core` | 零 `Activity`/`View`/`Widget`/`Toast`/`RecyclerView`/`PrintStream`；永久禁止静态 `HFXServer.instance` |

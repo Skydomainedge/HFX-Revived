@@ -204,7 +204,7 @@ keytool -genkeypair -v -keystore "$HOME\hfx-release.jks" -keyalg RSA -keysize 40
 
 ```powershell
 $labels = @(
-  @{ name = "module:core";           color = "0052CC"; desc = "Shared :core Java 8 transport engine & protocol" },
+  @{ name = "module:core";           color = "0052CC"; desc = "Shared :core Java 17 transport engine & protocol" },
   @{ name = "module:pc-engine";      color = "1D76DB"; desc = "PC headless engine (:pc-engine)" },
   @{ name = "module:pc-shell";       color = "5319E7"; desc = "PC thin CLI shell (:pc-shell)" },
   @{ name = "module:android-engine"; color = "0E8A16"; desc = "Android headless foreground engine layer" },

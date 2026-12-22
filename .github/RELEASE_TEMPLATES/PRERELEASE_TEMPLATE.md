@@ -22,7 +22,7 @@
 
 | Artifact | Target Platform | Size | SHA-256 |
 |---|---|---|---|
-| `{{APK_FILENAME}}` | Android (API 24+) | `{{APK_SIZE_HUMAN}}` | `{{APK_SHA256}}` |
+| `{{APK_FILENAME}}` | Android (API 34+) | `{{APK_SIZE_HUMAN}}` | `{{APK_SHA256}}` |
 | `{{PC_ZIP_FILENAME}}` | Windows 10/11 x64 (PC Bundle) | `{{PC_ZIP_SIZE_HUMAN}}` | `{{PC_ZIP_SHA256}}` |
 | `SHA256SUMS.txt` | All platforms (Manifest) | — | Standard `sha256sum` manifest |
 
@@ -47,8 +47,8 @@ sha256sum -c SHA256SUMS.txt
 
 ## Runtime Requirements & Triage Info
 
-- **PC**: JDK 17+ (recommended JDK 21) + `.NET 8` Desktop Runtime (for `HybridFileXferLauncher.exe` Win11 Toast host).
-- **Android**: Android 7.0+ (`API 24+`); `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`.
+- **PC**: JDK 21+ + `.NET 8` Desktop Runtime (for `HybridFileXferLauncher.exe` Win11 Toast host).
+- **Android**: Android 14+ (`API 34+`); `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`.
 - **Reporting regressions**: When opening an issue against `{{VERSION_TAG}}`, please include:
   1. Commit SHA (`{{SHORT_SHA}}`), PC OS / JDK version, Android model / OS version;
   2. Active rail combination (`USB_ADB` / `ncm0` / `rndis0` / `wlan0`) and pairing path (`mDNS` / `QR` / `-c adb` / `-c <ip>`);

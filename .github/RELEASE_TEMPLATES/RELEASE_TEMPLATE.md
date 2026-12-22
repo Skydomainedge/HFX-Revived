@@ -20,16 +20,16 @@
 
 | Component | Runtime / ABI Baseline | Compatibility Notes |
 |---|---|---|
-| `:core` | Java 8 bytecode (`major 52`) | Shared wire engine (`HFX v{{PROTOCOL_VERSION}}`), HMAC-SHA256 auth, JSON-RPC 2.0 IPC DTOs |
-| `:pc-engine` / `:pc-shell` | JDK 17+ (JDK 21 recommended) | Cross-platform headless engine (`hfx-engine`) & CLI shell (`hfx-shell`) |
+| `:core` | Java 17 bytecode (`major 61`) | Shared wire engine (`HFX v{{PROTOCOL_VERSION}}`), HMAC-SHA256 auth, JSON-RPC 2.0 IPC DTOs |
+| `:pc-engine` / `:pc-shell` | JDK 21+ | Cross-platform headless engine (`hfx-engine`) & CLI shell (`hfx-shell`) |
 | `HybridFileXferLauncher` | Windows 10/11 x64 · `.NET 8` Desktop Runtime | Native Win11 inline Toast QR host + Win32 Job Object process tree guard |
-| `:android` | Android 7.0+ (`API 24+`) · `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` | Foreground headless `HfxEngineService` (`IHfxEngine.aidl`) + offline CameraX/ZXing QR |
+| `:android` | Android 14+ (`API 34+`) · `arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64` | Foreground headless `HfxEngineService` (`IHfxEngine.aidl`) + offline CameraX/ZXing QR |
 
 ## Artifacts & Integrity Verification
 
 | Artifact | Target Platform | Size | SHA-256 |
 |---|---|---|---|
-| `{{APK_FILENAME}}` | Android (API 24+) | `{{APK_SIZE_HUMAN}}` | `{{APK_SHA256}}` |
+| `{{APK_FILENAME}}` | Android (API 34+) | `{{APK_SIZE_HUMAN}}` | `{{APK_SHA256}}` |
 | `{{PC_ZIP_FILENAME}}` | Windows 10/11 x64 (PC Bundle) | `{{PC_ZIP_SIZE_HUMAN}}` | `{{PC_ZIP_SHA256}}` |
 | `SHA256SUMS.txt` | All platforms (Manifest) | — | Standard `sha256sum` manifest |
 

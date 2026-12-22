@@ -16,7 +16,7 @@
    - `Feature/Fix Branch` -> `PR with Conventional Title & Template` -> `All Required CI Checks Green` -> `Merge to main` -> `(Optional) docs/releases/<tag>.md Highlights` -> `Push SemVer Tag (vX.Y.Z[-prerelease]) on main` -> `github-actions[bot] Clean-Room Verify Gate + Template Rendering (.github/RELEASE_TEMPLATES/) + Build & Draft Release` -> `Human Review & Publish`.
    - Never hand-craft ad-hoc Release Note layouts that bypass `.github/RELEASE_TEMPLATES/{RELEASE,PRERELEASE}_TEMPLATE.md` or `docs/releases/README.md`.
 4. **Module Decoupling & Architecture Red Lines**:
-   - `:core`: Java 8 (major 52), zero Android / UI / `PrintStream`.
+   - `:core`: Java 17 minimum (current release 17, major 61), zero Android / UI / `PrintStream`.
    - `:pc-engine`: zero AWT / Swing / Android / business `PrintStream`; bounded shutdown with zero non-daemon leaks / zombie processes.
    - `:android` (`engine/`): zero UI / `PrintStream`, zero static `HFXServer.instance`.
    - `HybridFileXferLauncher`: `.NET 8` Release `-warnaserror`, zero `placement="hero"`, mandatory Win32 Job Object (`KILL_ON_JOB_CLOSE`) self-check.

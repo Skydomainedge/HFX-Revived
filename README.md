@@ -60,7 +60,7 @@
 | 维度 | `v4.0.0-alpha.4`（`8df56cb`） | `v4.5-0` 现代底座（`56dfdb6`，本地已验收） | 关键工程价值 |
 |---|---|---|---|
 | **构建工具链** | Gradle 8 / Groovy DSL / NDK `26.1` | **Gradle `9.9.4`**（含 `distributionSha256Sum`）+ **AGP `9.5.3`** + **Shadow `9.6.1`** + Kotlin DSL & `libs.versions.toml` | 现代化构建栈、供应链 SHA-256 校验锁死、全模块声明式依赖目录 |
-| **JDK 与字节码分层** | 混合 Java 8/17，缺少全栈版本锁 | **JDK 21 构建**；`:core` 强制 **Java 8（`major 52`）**；`:pc-*` Java 17；`:android` Java 21 经 D8 降糖兼容 `minSdk 24` | 兼顾核心极致兼容与现代语言/工具链特性，字节码红线 CI 硬守护 |
+| **JDK 与字节码分层** | 旧版缺少统一版本锁 | JDK 21 构建，`:core` 最低 Java 17（当前 release 17、major 61），PC 模块 release 21，Android Java 21、minSdk 34 | 按 [构建策略](scripts/gate-policy.properties) 核对 Gradle 声明和产物字节码 |
 | **Android 15+ 16 KB ELF** | 未做 16 KB 页对齐 | **NDK `27.3.13750724 (r27d)`** + `-Wl,-z,max-page-size=16384` + **CameraX `1.7.0`**；全 ABI **12/12 `.so` `p_align=0x4000`** + `zipalign -P 16` + 16 KB AVD `3/3 .so dlopen` 实绿（`targetSdk=34` 隔离 API 35 FGS 变更） | 彻底满足 Android 15/16 16 KB 页大小硬性准入 |
 | **提权与日志供应链** | 遗留 GPL `rikka/sui/util`、多日志绑定隐患 | 剥离 GPL 模块，引入 **MIT `XiaoTong6666/Shizuku-API 13.1.6`** + **Apache-2.0 `libsu 6.0.0`**；Shadow JAR 唯一 **SLF4J `2.0.7`**（写 `stderr`，零污染 `stdout` NDJSON） | 许可证 100% 合规，彻底消除 `stdout` 协议流污染 |
 | **发现与关闭生命周期** | `jmdns:3.5.9` 非守护线程泄漏、`System.exit(0)` 兜底 | **方案 B 纯 Java 守护线程 UDP 5353 mDNS** + **`BoundedShutdownCoordinator`（≤3.5s）** + 无 `System.exit(0)` 零非守护线程自然退场 | 消灭后台僵尸线程与退出卡死 |
@@ -104,7 +104,7 @@ flowchart TB
         MOB_UI --> MOB_IPC --> MOB_ENG
     end
 
-    CORE[":core 纯 Java 8 (major 52) 共享传输内核\nHFX v400 · DataByteChannel(writev) · LRU WriteFileCall · BoundedShutdownCoordinator · IPC v2 DTO"]
+    CORE[":core 纯 Java 17 (major 61) 共享传输内核\nHFX v400 · DataByteChannel(writev) · LRU WriteFileCall · BoundedShutdownCoordinator · IPC v2 DTO"]
     PC_ENG --> CORE
     MOB_ENG --> CORE
 ```
@@ -114,11 +114,11 @@ flowchart TB
 
 | 模块 / 目录 | 语言与字节码基线 | 职责边界 |
 |---|---|---|
-| `:core` | Java 8（`major 52`） | 双端唯一共享传输引擎、HFX v400 协议、HMAC/配对编解码、`BoundedShutdownCoordinator`、统一 IPC `v1`/`v2` DTO（严格零 `java.time` / Android / UI / `PrintStream`） |
-| `:pc-engine` | Java 17 | PC 无头传输引擎守护进程（方案 B UDP mDNS + 唯一 SLF4J `2.0.7`），产出 `hfx-engine-*.jar`（零 AWT / Swing / Android / 业务 `PrintStream`） |
-| `:pc-shell` | Java 17 | 极薄 CLI 壳与轻量 Win11 Toast 兜底，100% 向后兼容 `-c adb` / `-c <ip>`，产出 `hfx-shell-*.jar` |
+| `:core` | Java 17（`major 61`） | 双端唯一共享传输引擎、HFX v400 协议、HMAC/配对编解码、`BoundedShutdownCoordinator`、统一 IPC `v1`/`v2` DTO（严格零 Android / UI / `PrintStream`） |
+| `:pc-engine` | Java 21 | PC 无头传输引擎守护进程（方案 B UDP mDNS + 唯一 SLF4J `2.0.7`），产出 `hfx-engine-*.jar`（零 AWT / Swing / Android / 业务 `PrintStream`） |
+| `:pc-shell` | Java 21 | 极薄 CLI 壳与轻量 Win11 Toast 兜底，100% 向后兼容 `-c adb` / `-c <ip>`，产出 `hfx-shell-*.jar` |
 | `HybridFileXferLauncher` | C# / `.NET 8`（Win11） | 原生 WinRT Toast 宿主（`--ipc=stdio`），负责原子 Win32 Job Object 托管、无裁切 QR 展示与配对自动撤回（`-warnaserror` 零警告） |
-| `:android` | Java 21 源码（D8 兼容 API 24+）+ JNI C++（NDK `r27d` 16 KB ELF） | `engine/` 无头前台服务层（零 UI / `PrintStream` 字节码守护、禁静态 `HFXServer.instance`）+ 极薄展示壳与离线 CameraX `1.7.0`/ZXing 扫码页 |
+| `:android` | Java 21 源码（D8 兼容 API 34+）+ JNI C++（NDK `r27d` 16 KB ELF） | `engine/` 无头前台服务层（零 UI / `PrintStream` 字节码守护、禁静态 `HFXServer.instance`）+ 极薄展示壳与离线 CameraX `1.7.0`/ZXing 扫码页 |
 | `scripts/` | Batch / PowerShell / Python | Windows 一键启动脚本、SHA-256 校验器、16 KB ELF / 许可证 / `LIFE-01` 强杀门禁脚本 |
 
 ---
@@ -127,8 +127,8 @@ flowchart TB
 ## 快速上手
 
 ### 环境要求
-- **PC 端**：Windows 10/11（或 Linux/macOS 使用纯 Java CLI）、**JDK 21**（运行最低 JDK 17+）；使用 Win11 原生 Toast 宿主需 `.NET 8` 运行时。
-- **Android 端**：Android 7.0+（API 24+，完整支持 Android 15/16 16 KB 页大小设备）；访问 `/Android/data` 等受限目录可选配合 [Shizuku](https://shizuku.rikka.app/) 或 Root 管理器（`v4.5-a2` 将落地纯数据驱动直连通道）。
+- **PC 端**：Windows 10/11（或 Linux/macOS 使用纯 Java CLI）、**JDK 21**（编译与运行）；使用 Win11 原生 Toast 宿主需 `.NET 8` 运行时。
+- **Android 端**：Android 14+（API 34+，完整支持 Android 15/16 16 KB 页大小设备）；访问 `/Android/data` 等受限目录可选配合 [Shizuku](https://shizuku.rikka.app/) 或 Root 管理器（`v4.5-a2` 将落地纯数据驱动直连通道）。
 
 ### 方式一：零配置自动发现与 Win11 通知扫码绑定（推荐）
 
@@ -176,7 +176,7 @@ flowchart TB
 <a id="build-from-source"></a>
 ## 源码构建与测试
 
-在仓库根目录执行全量测试、产物构建与关键治理校验（需本机配置 **JDK 21**、Android SDK `compileSdk 36` / **NDK `27.3.13750724`** / CMake `3.22.1` 与 `.NET 8 SDK`）：
+在仓库根目录执行全量测试、产物构建与关键治理校验（需本机配置 **JDK 21**、Android SDK `compileSdk 37` / **NDK `27.3.13750724`** / CMake `3.22.1` 与 `.NET 8 SDK`）：
 
 ```powershell
 # 1. 全量单元测试 + 无头引擎/薄壳 Fat JAR + Android Debug APK
@@ -238,7 +238,7 @@ CI 按变更选择 Linux Gradle 模块与 Windows 验证，Release 复用同一�
 
 | 门禁类别 | 核心量化阈值 | 当前状态 |
 |---|---|---|
-| **架构与供应链红线** | `:core` 100% Java 8 `major 52`（零 `java.time`/UI/`PrintStream`）；Shadow JAR 单 SLF4J `2.0.7`；12/12 `.so` 16 KB ELF；零 GPL 侵入；Win11 Toast 禁 `placement="hero"`；零 `L3-D` KPM | **`v4.5-0` 本地全绿**（持续强制） |
+| **架构与供应链红线** | `:core` Java 17 `major 61`（零 Android/UI/`PrintStream`）；Shadow JAR 单 SLF4J `2.0.7`；12/12 `.so` 16 KB ELF；零 GPL 侵入；Win11 Toast 禁 `placement="hero"`；零 `L3-D` KPM | 旧版结果仅供追溯，当前结果按对应提交的门禁判定 |
 | **生命周期与防僵尸** | 非守护线程增量 `= 0`；取消终态 **≤2.5s**；有界关闭返回 **≤3.5s**（独立验证静默释放）；Windows 强杀宿主 **≤5s** 进程树/端口/JAR 锁归零且共享 `adb.exe` 存活 | **`v4.5-0` 退场/强杀已验**；取消静默归 `a1` 深化 |
 | **吞吐与稳态曲线** | 纯内聚改动持续大文件与小文件吞吐 **≥97%** 基线（单配置 ≥95%）；记录 1s 窗口 `CV`、最低谷值与最大零吞吐停顿 `max_stall_ms` 严禁劣化 | `Stage 0` 基线采集中 → `a1` 强约束 |
 | **热路径、内存与背压** | 传输内循环诊断 **`0 B/block`**；纯拆解 **`0` 新增每帧分配**；1,000 轮循环 + 慢盘注入后 JNI 未释放严格 **`= 0`**、**`0` 双释放**、峰值受全局账本封顶 | `a1` Stage 1–3 硬门禁 |

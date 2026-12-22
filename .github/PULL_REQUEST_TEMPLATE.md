@@ -31,7 +31,7 @@
   - [ ] 否
   - [ ] 是（请说明向后兼容策略，或版本协商位）：
 - **架构红线自查（逐项确认未违背）**：
-  - [ ] `:core` 保持 Java 8（major 52），零 Android / AWT / Swing / `PrintStream` 引用
+  - [ ] `:core` 按策略核验 Java 17（release 17、major 61），零 Android / AWT / Swing / `PrintStream` 引用
   - [ ] `:pc-engine` 保持零 AWT / Swing / Android / 业务 `PrintStream` 引用
   - [ ] Android `engine/` 保持零 UI / `PrintStream` 引用，且永久零静态 `HFXServer.instance`
   - [ ] Win11 Toast 严禁 `placement="hero"`；Sidecar/子进程改动遵守 Win32 Job Object 与有界退出零残留红线
