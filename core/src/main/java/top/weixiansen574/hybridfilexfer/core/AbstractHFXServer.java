@@ -5,8 +5,6 @@ import java.io.File;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
-import java.nio.channels.SelectionKey;
-import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
@@ -33,6 +31,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.hybridfilexfer.core.protocol.SessionAuthProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
+import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
@@ -41,7 +40,7 @@ import top.weixiansen574.nio.DataByteChannel;
  * Pure Java HFX v4 server base (zero Android / UI dependencies).
  *
  * <p>Implements the v400 {@code HFXC} control handshake, optional HMAC-SHA256
- * peer verification, {@link Selector}-driven parallel {@code HFXD} data channel
+ * peer verification, transport-driven parallel {@code HFXD} data channel
  * registration by {@code (sessionToken, railId, streamIdx)}, and optional symmetric
  * peer command handling via {@link #startControlLoop(ClientCallBack)}.</p>
  */
@@ -69,7 +68,7 @@ public abstract class AbstractHFXServer extends HFXService {
     /** Owns accepted sockets until the entire handshake is atomically published. */
     private static final class ServerRun {
         final Thread worker = Thread.currentThread();
-        final Set<SocketChannel> pending = new HashSet<>();
+        ServerAdmissionScheduler admission;
         ServerSocketChannel listener;
         boolean cancelled;
         boolean finished;
@@ -194,6 +193,7 @@ public abstract class AbstractHFXServer extends HFXService {
                     throw new IOException("Server startup cancelled");
                 }
                 run.listener = ssc;
+                run.admission = new ServerAdmissionScheduler(ssc, transportProvider);
                 this.serverSocketChannel = ssc;
             }
             transportProvider.configureListener(ssc);
@@ -210,12 +210,11 @@ public abstract class AbstractHFXServer extends HFXService {
         callback.onServerStarted();
 
         while (true) {
-            SocketChannel controlSocket = ssc.accept();
+            SocketChannel controlSocket = run.admission.acceptControl();
             DataByteChannel ctrl = null;
             List<TransferConnection> dataConns = null;
             boolean committed = false;
             try {
-                ownPendingSocket(ssc, controlSocket);
                 ctrl = createHandshakeChannel(controlSocket);
                 byte[] magic = new byte[4];
                 ctrl.readFully(magic);
@@ -309,7 +308,7 @@ public abstract class AbstractHFXServer extends HFXService {
                 List<DegradedRailRecord> degradedList = Collections.emptyList();
                 if (decoupled) {
                     DecoupledAcceptOutcome outcome = acceptDataChannelsDecoupled(
-                            ssc, controlSocket, ctrl, sessionInterfaces, effectiveStreamCounts,
+                            run.admission, ssc, controlSocket, ctrl, sessionInterfaces, effectiveStreamCounts,
                             totalStreams, sessionToken, callback);
                     if (outcome == null) {
                         continue;
@@ -319,7 +318,7 @@ public abstract class AbstractHFXServer extends HFXService {
                     ctrl.writeBoolean(true);
                 } else {
                     dataConns = acceptDataChannelsParallel(
-                            ssc, controlSocket, ctrl, sessionInterfaces, effectiveStreamCounts,
+                            run.admission, ssc, controlSocket, ctrl, sessionInterfaces, effectiveStreamCounts,
                             totalStreams, sessionToken, callback);
                     if (dataConns == null) {
                         continue;
@@ -379,7 +378,7 @@ public abstract class AbstractHFXServer extends HFXService {
                     this.connections = dataConns;
                     this.degradedRails = Collections.unmodifiableList(new ArrayList<>(degradedList));
                     this.peerLoopExitNotified.set(false);
-                    run.pending.clear();
+                    run.admission.publishAccepted();
                     run.published = true;
                 }
                 for (DegradedRailRecord d : degradedList) {
@@ -580,7 +579,22 @@ public abstract class AbstractHFXServer extends HFXService {
         }
     }
 
+    /** Preserves the historical reflective test seam while production passes run-owned scheduling state. */
     private DecoupledAcceptOutcome acceptDataChannelsDecoupled(
+            ServerSocketChannel ssc,
+            SocketChannel controlSocket,
+            DataByteChannel ctrl,
+            List<ServerNetInterface> interfaceList,
+            int[] streamCounts,
+            int totalStreams,
+            byte[] sessionToken,
+            ServerHandshakeCallback callback) throws IOException {
+        return acceptDataChannelsDecoupled(new ServerAdmissionScheduler(ssc, transportProvider), ssc,
+                controlSocket, ctrl, interfaceList, streamCounts, totalStreams, sessionToken, callback);
+    }
+
+    private DecoupledAcceptOutcome acceptDataChannelsDecoupled(
+            ServerAdmissionScheduler admission,
             ServerSocketChannel ssc,
             SocketChannel controlSocket,
             DataByteChannel ctrl,
@@ -606,19 +620,18 @@ public abstract class AbstractHFXServer extends HFXService {
                     callback.onAcceptFailed("timeout");
                     return null;
                 }
-                TransportProvider.ServerAdmissionEvent admissionEvent = transportProvider.awaitServerAdmission(
-                        ssc, controlSocket, Math.min(remaining, 250));
-                if (admissionEvent == TransportProvider.ServerAdmissionEvent.CONTROL_READY) {
+                ServerAdmissionReadiness.Event admissionEvent = admission.awaitDataAdmission(
+                        controlSocket, Math.min(remaining, 250));
+                if (admissionEvent == ServerAdmissionReadiness.Event.CONTROL_READY) {
                     break;
                 }
-                if (admissionEvent == TransportProvider.ServerAdmissionEvent.LISTENER_READY) {
-                    SocketChannel dataSc = ssc.accept();
+                if (admissionEvent == ServerAdmissionReadiness.Event.LISTENER_READY) {
+                    SocketChannel dataSc = admission.acceptData();
                     if (dataSc == null) {
                         continue;
                     }
                     boolean socketHandedOff = false;
                     try {
-                        ownPendingSocket(ssc, dataSc);
                         TransportChannel dataTransport = transportProvider.adapt(dataSc);
                         DataChannelHandshake.DataHello hello =
                                 DataChannelRegistration.readClientHelloWithTimeout(
@@ -655,7 +668,7 @@ public abstract class AbstractHFXServer extends HFXService {
                     } finally {
                         if (!socketHandedOff) {
                             closeQuietly(dataSc);
-                            forgetPendingSocket(ssc, dataSc);
+                            admission.forget(dataSc);
                         }
                     }
                 }
@@ -726,6 +739,7 @@ public abstract class AbstractHFXServer extends HFXService {
     }
 
     private List<TransferConnection> acceptDataChannelsParallel(
+            ServerAdmissionScheduler admission,
             ServerSocketChannel ssc,
             SocketChannel controlSocket,
             DataByteChannel ctrl,
@@ -744,105 +758,69 @@ public abstract class AbstractHFXServer extends HFXService {
         try {
             int accepted = 0;
             long deadline = System.currentTimeMillis() + ProtocolConstants.DATA_HANDSHAKE_TIMEOUT_MS;
-            Selector selector = Selector.open();
-            try {
-                ssc.configureBlocking(false);
-                controlSocket.configureBlocking(false);
-                ssc.register(selector, SelectionKey.OP_ACCEPT);
-                controlSocket.register(selector, SelectionKey.OP_READ);
-
-                while (accepted < totalStreams) {
-                    requireOpenListener(ssc);
-                    long remaining = deadline - System.currentTimeMillis();
-                    if (remaining <= 0) {
-                        callback.onAcceptFailed("timeout");
-                        return null;
-                    }
-                    selector.select(Math.min(remaining, 250));
-                    Set<SelectionKey> keys = selector.selectedKeys();
-                    // Always check controlSocket abort/disconnect BEFORE accepting new sockets on ssc,
-                    // so a rapid fallback retry connection queued on ssc is never consumed as a stale HFXD stream.
-                    boolean controlAborted = false;
-                    for (SelectionKey key : keys) {
-                        if (key.isValid() && key.isReadable() && key.channel() == controlSocket) {
-                            controlAborted = true;
-                            break;
+            while (accepted < totalStreams) {
+                requireOpenListener(ssc);
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    callback.onAcceptFailed("timeout");
+                    return null;
+                }
+                ServerAdmissionReadiness.Event admissionEvent = admission.awaitDataAdmission(
+                        controlSocket, Math.min(remaining, 250));
+                if (admissionEvent == ServerAdmissionReadiness.Event.CONTROL_READY) {
+                    // Resolve protocol abort in core before accepting a queued retry as an HFXD stream.
+                    String failedName = "aborted";
+                    try {
+                        if (!ctrl.readBoolean()) {
+                            failedName = ctrl.readUTF();
                         }
+                    } catch (IOException ignored) {
                     }
-                    if (controlAborted) {
-                        keys.clear();
-                        restoreBlocking(ssc, controlSocket, selector);
-                        String failedName = "aborted";
+                    callback.onAcceptFailed(failedName);
+                    return null;
+                }
+                if (admissionEvent != ServerAdmissionReadiness.Event.LISTENER_READY) {
+                    continue;
+                }
+                SocketChannel dataSc = admission.acceptData();
+                if (dataSc == null) {
+                    continue;
+                }
+                boolean socketHandedOff = false;
+                try {
+                    TransportChannel dataTransport = transportProvider.adapt(dataSc);
+                    DataChannelHandshake.DataHello hello = DataChannelRegistration.readClientHelloWithTimeout(
+                            dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
+                    boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
+                            && hello.railId >= 0
+                            && hello.railId < interfaceList.size()
+                            && hello.streamIndex >= 0
+                            && hello.streamIndex < streamCounts[hello.railId]
+                            && slots[hello.railId][hello.streamIndex] == null;
+                    if (!valid) {
                         try {
-                            boolean ok = ctrl.readBoolean();
-                            if (!ok) {
-                                failedName = ctrl.readUTF();
-                            }
+                            DataChannelRegistration.writeServerAck(dataTransport, false);
                         } catch (IOException ignored) {
                         }
-                        callback.onAcceptFailed(failedName);
-                        return null;
+                        continue;
                     }
+                    dataSc.configureBlocking(true);
+                    DataChannelRegistration.writeServerAck(dataTransport, true);
 
-                    Iterator<SelectionKey> it = keys.iterator();
-                    while (it.hasNext()) {
-                        SelectionKey key = it.next();
-                        it.remove();
-                        if (!key.isValid()) {
-                            continue;
-                        }
-                        if (key.isAcceptable() && key.channel() == ssc) {
-                            SocketChannel dataSc = ssc.accept();
-                            if (dataSc == null) {
-                                continue;
-                            }
-                            boolean socketHandedOff = false;
-                            try {
-                                ownPendingSocket(ssc, dataSc);
-                                TransportChannel dataTransport = transportProvider.adapt(dataSc);
-                                DataChannelHandshake.DataHello hello =
-                                        DataChannelRegistration.readClientHelloWithTimeout(
-                                                dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
-                                boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
-                                        && hello.railId >= 0
-                                        && hello.railId < interfaceList.size()
-                                        && hello.streamIndex >= 0
-                                        && hello.streamIndex < streamCounts[hello.railId]
-                                        && slots[hello.railId][hello.streamIndex] == null;
-                                if (!valid) {
-                                    try {
-                                        DataChannelRegistration.writeServerAck(dataTransport, false);
-                                    } catch (IOException ignored) {
-                                    }
-                                    closeQuietly(dataSc);
-                                    continue;
-                                }
-                                dataSc.configureBlocking(true);
-                                DataChannelRegistration.writeServerAck(dataTransport, true);
-
-                                ServerNetInterface rail = interfaceList.get(hello.railId);
-                                slots[hello.railId][hello.streamIndex] = new TransferConnection(
-                                        hello.railId,
-                                        hello.streamIndex,
-                                        rail.name,
-                                        rail.railType,
-                                        dataTransport.dataChannel());
-                                socketHandedOff = true;
-                                accepted++;
-                                callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);
-                            } catch (IOException e) {
-                                closeQuietly(dataSc);
-                            } finally {
-                                if (!socketHandedOff) {
-                                    closeQuietly(dataSc);
-                                    forgetPendingSocket(ssc, dataSc);
-                                }
-                            }
-                        }
+                    ServerNetInterface rail = interfaceList.get(hello.railId);
+                    slots[hello.railId][hello.streamIndex] = new TransferConnection(
+                            hello.railId, hello.streamIndex, rail.name, rail.railType, dataTransport.dataChannel());
+                    socketHandedOff = true;
+                    accepted++;
+                    callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);
+                } catch (IOException e) {
+                    closeQuietly(dataSc);
+                } finally {
+                    if (!socketHandedOff) {
+                        closeQuietly(dataSc);
+                        admission.forget(dataSc);
                     }
                 }
-            } finally {
-                restoreBlocking(ssc, controlSocket, selector);
             }
 
             List<TransferConnection> ordered = new ArrayList<>(totalStreams);
@@ -882,27 +860,6 @@ public abstract class AbstractHFXServer extends HFXService {
         return nonAdb.isEmpty() ? interfaceList : nonAdb;
     }
 
-    private static void restoreBlocking(ServerSocketChannel ssc, SocketChannel controlSocket, Selector selector) {
-        if (selector != null) {
-            try {
-                selector.close();
-            } catch (IOException ignored) {
-            }
-        }
-        if (ssc != null && ssc.isOpen()) {
-            try {
-                ssc.configureBlocking(true);
-            } catch (IOException ignored) {
-            }
-        }
-        if (controlSocket != null && controlSocket.isOpen()) {
-            try {
-                controlSocket.configureBlocking(true);
-            } catch (IOException ignored) {
-            }
-        }
-    }
-
     private static void closeSlots(TransferConnection[][] slots) {
         for (TransferConnection[] row : slots) {
             if (row == null) continue;
@@ -935,38 +892,9 @@ public abstract class AbstractHFXServer extends HFXService {
         }
     }
 
-    private void ownPendingSocket(ServerSocketChannel listener, SocketChannel socket) throws IOException {
-        synchronized (serverLifecycleLock) {
-            try {
-                ServerRun run = serverRun;
-                if (run == null || run.listener != listener) {
-                    throw new IOException("Server generation no longer owns listener");
-                }
-                requireRunning(run);
-                run.pending.add(socket);
-            } catch (IOException e) {
-                closeQuietly(socket);
-                throw e;
-            }
-        }
-    }
-
-    private void forgetPendingSocket(ServerSocketChannel listener, SocketChannel socket) {
-        synchronized (serverLifecycleLock) {
-            if (serverRun != null && serverRun.listener == listener) {
-                serverRun.pending.remove(socket);
-            }
-        }
-    }
-
     private void closePendingSockets(ServerRun run) {
-        List<SocketChannel> sockets;
-        synchronized (serverLifecycleLock) {
-            sockets = new ArrayList<>(run.pending);
-            run.pending.clear();
-        }
-        for (SocketChannel socket : sockets) {
-            closeQuietly(socket);
+        if (run.admission != null) {
+            run.admission.closePending();
         }
     }
 
@@ -981,7 +909,9 @@ public abstract class AbstractHFXServer extends HFXService {
             }
         }
         if (run != null) {
-            closePendingSockets(run);
+            if (run.admission != null) {
+                run.admission.cancel();
+            }
         }
     }
 
@@ -1106,7 +1036,9 @@ public abstract class AbstractHFXServer extends HFXService {
         try {
             // Close I/O first: neither a peer nor an interrupt is needed to release reads.
             closeQuietly(run.listener);
-            closePendingSockets(run);
+            if (run.admission != null) {
+                run.admission.cancel();
+            }
             cancelActiveTransfer();
             stopControlLoop();
             closeConnections(connections);

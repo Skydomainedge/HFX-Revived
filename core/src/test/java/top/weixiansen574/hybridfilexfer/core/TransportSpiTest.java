@@ -6,6 +6,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
@@ -19,8 +20,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import top.weixiansen574.hybridfilexfer.core.protocol.DataChannelHandshake;
 import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
 import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.nio.NioTransportAdapter;
 import top.weixiansen574.nio.DataByteChannel;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -202,16 +205,56 @@ public class TransportSpiTest {
             listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
             dataClient.connect(listener.getLocalAddress());
             pair.peer.write(ByteBuffer.wrap(new byte[]{1}));
-            assertEquals(TransportProvider.ServerAdmissionEvent.CONTROL_READY,
+            assertEquals(ServerAdmissionReadiness.Event.CONTROL_READY,
                     provider.awaitServerAdmission(listener, pair.raw, 500));
             assertTrue(listener.isBlocking());
             assertTrue(pair.raw.isBlocking());
 
             assertEquals(1, pair.raw.read(ByteBuffer.allocate(1)));
-            assertEquals(TransportProvider.ServerAdmissionEvent.LISTENER_READY,
+            assertEquals(ServerAdmissionReadiness.Event.LISTENER_READY,
                     provider.awaitServerAdmission(listener, pair.raw, 500));
             assertTrue(listener.isBlocking());
             assertTrue(pair.raw.isBlocking());
+        }
+    }
+
+    @Test
+    public void nioCompatibilityFacadeDelegatesToIsolatedSameModuleImplementation() throws Exception {
+        assertEquals("top.weixiansen574.hybridfilexfer.core.transport",
+                NioTransportProvider.class.getPackage().getName());
+        assertEquals("top.weixiansen574.hybridfilexfer.core.transport.nio",
+                NioTransportAdapter.class.getPackage().getName());
+        assertTrue(TransportProvider.class.isAssignableFrom(NioTransportProvider.class));
+        assertTrue(ServerAdmissionReadiness.class.isAssignableFrom(NioTransportProvider.class));
+        assertEquals(NioTransportAdapter.class,
+                NioTransportProvider.class.getDeclaredField("delegate").getType());
+        assertEquals(4 * 1024 * 1024, top.weixiansen574.hybridfilexfer.core.transport.SocketTuner.DEFAULT_SOCKET_BUFFER_SIZE);
+    }
+
+    @Test
+    public void serverOrchestratorAndCompatibilityFacadeDoNotContainNioSelectorImplementation() throws Exception {
+        String serverBytecode = classFileSymbols(AbstractHFXServer.class);
+        String facadeBytecode = classFileSymbols(NioTransportProvider.class);
+        assertFalse(serverBytecode.contains("java/nio/channels/Selector"));
+        assertFalse(serverBytecode.contains("java/nio/channels/SelectionKey"));
+        assertFalse(facadeBytecode.contains("java/nio/channels/Selector"));
+        assertFalse(facadeBytecode.contains("java/nio/channels/SelectionKey"));
+        assertFalse(facadeBytecode.contains("java/nio/channels/SocketChannel"));
+    }
+
+    private static String classFileSymbols(Class<?> type) throws IOException {
+        String resource = type.getSimpleName() + ".class";
+        try (InputStream input = type.getResourceAsStream(resource)) {
+            if (input == null) {
+                throw new IOException("Missing class resource: " + resource);
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[1024];
+            int count;
+            while ((count = input.read(buffer)) >= 0) {
+                bytes.write(buffer, 0, count);
+            }
+            return new String(bytes.toByteArray(), java.nio.charset.StandardCharsets.ISO_8859_1);
         }
     }
 

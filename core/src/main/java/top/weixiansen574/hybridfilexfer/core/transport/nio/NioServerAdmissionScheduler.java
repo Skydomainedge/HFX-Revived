@@ -1,4 +1,4 @@
-package top.weixiansen574.hybridfilexfer.core.transport;
+package top.weixiansen574.hybridfilexfer.core.transport.nio;
 
 import java.io.IOException;
 import java.nio.channels.ByteChannel;
@@ -8,14 +8,16 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 
+import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
+
 /** Owns the readiness wait used while a server admits data rails for a control session. */
 final class NioServerAdmissionScheduler {
     private NioServerAdmissionScheduler() {
     }
 
-    static TransportProvider.ServerAdmissionEvent await(NetworkChannel listener,
-                                                         ByteChannel controlSocket,
-                                                         long timeoutMs) throws IOException {
+    static ServerAdmissionReadiness.Event await(NetworkChannel listener,
+                                                ByteChannel controlSocket,
+                                                long timeoutMs) throws IOException {
         if (!(listener instanceof ServerSocketChannel) || !(controlSocket instanceof SocketChannel)) {
             throw new IOException("Server admission requires NIO server and socket channels");
         }
@@ -30,13 +32,13 @@ final class NioServerAdmissionScheduler {
 
             SelectionKey controlKey = control.keyFor(selector);
             if (controlKey != null && controlKey.isValid() && controlKey.isReadable()) {
-                return TransportProvider.ServerAdmissionEvent.CONTROL_READY;
+                return ServerAdmissionReadiness.Event.CONTROL_READY;
             }
             SelectionKey listenerKey = server.keyFor(selector);
             if (listenerKey != null && listenerKey.isValid() && listenerKey.isAcceptable()) {
-                return TransportProvider.ServerAdmissionEvent.LISTENER_READY;
+                return ServerAdmissionReadiness.Event.LISTENER_READY;
             }
-            return TransportProvider.ServerAdmissionEvent.TIMED_OUT;
+            return ServerAdmissionReadiness.Event.TIMED_OUT;
         } finally {
             restoreBlocking(server);
             restoreBlocking(control);
