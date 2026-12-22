@@ -659,7 +659,7 @@ public abstract class AbstractHFXServer extends HFXService {
                                 hello.streamIndex,
                                 rail.name,
                                 rail.railType,
-                                dataTransport.dataChannel());
+                                dataTransport.dataChannel(), transportProvider);
                         socketHandedOff = true;
                         accepted++;
                         callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);
@@ -809,7 +809,8 @@ public abstract class AbstractHFXServer extends HFXService {
 
                     ServerNetInterface rail = interfaceList.get(hello.railId);
                     slots[hello.railId][hello.streamIndex] = new TransferConnection(
-                            hello.railId, hello.streamIndex, rail.name, rail.railType, dataTransport.dataChannel());
+                            hello.railId, hello.streamIndex, rail.name, rail.railType,
+                            dataTransport.dataChannel(), transportProvider);
                     socketHandedOff = true;
                     accepted++;
                     callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);

@@ -30,6 +30,7 @@ import top.weixiansen574.hybridfilexfer.core.callback.ClientCallBack;
 import top.weixiansen574.hybridfilexfer.core.callback.ConnectServerCallback;
 import top.weixiansen574.hybridfilexfer.core.callback.ServerHandshakeCallback;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
 
 import static org.junit.Assert.assertEquals;
@@ -239,6 +240,7 @@ public class DirectoryAndControlLockTest {
     }
 
     private static final class TestServer extends AbstractHFXServer {
+        TestServer() { super(new NioTransportProvider()); }
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override protected WriteFileCall createWriteFileCall(LinkedBlockingDeque<ByteBuffer> b, int d) { return null; }
         @Override protected ReadFileCall createReadFileCall(LinkedBlockingDeque<ByteBuffer> b, List<RemoteFile> f,
@@ -246,7 +248,9 @@ public class DirectoryAndControlLockTest {
     }
 
     private static final class TestClient extends HFXClient {
-        TestClient(String host, int port, String homeDir) { super(host, port, homeDir); }
+        TestClient(String host, int port, String homeDir) {
+            super(host, port, homeDir, new NioTransportProvider());
+        }
         @Override public ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override public long getAvailableMemoryMB() { return 1024; }
         @Override protected boolean deleteLocalFile(String path) { return false; }

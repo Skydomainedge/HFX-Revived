@@ -36,6 +36,7 @@ import top.weixiansen574.hybridfilexfer.core.OpenFileHandle;
 import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
 import top.weixiansen574.hybridfilexfer.core.Utils;
 import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.bean.Directory;
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile;
 import top.weixiansen574.hybridfilexfer.core.callback.ConnectServerCallback;
@@ -673,6 +674,7 @@ public class AndroidShellIsolationAndV2IpcTest {
     }
 
     private static final class LoopbackServer extends AbstractHFXServer {
+        LoopbackServer() { super(new NioTransportProvider()); }
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override protected WriteFileCall createWriteFileCall(LinkedBlockingDeque<ByteBuffer> buffers, int dequeCount) {
             return new JvmWriteFileCall(buffers, dequeCount);
@@ -686,7 +688,7 @@ public class AndroidShellIsolationAndV2IpcTest {
 
     private static class LoopbackClient extends HFXClient {
         LoopbackClient(String host, int port, String homeDir) {
-            super(host, port, homeDir);
+            super(host, port, homeDir, new NioTransportProvider());
         }
 
         @Override public ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }

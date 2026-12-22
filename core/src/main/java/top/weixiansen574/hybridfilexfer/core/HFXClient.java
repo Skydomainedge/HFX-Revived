@@ -36,7 +36,6 @@ import top.weixiansen574.hybridfilexfer.core.protocol.HmacAuth;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
-import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
@@ -85,7 +84,7 @@ public abstract class HFXClient extends HFXService {
     }
 
     public HFXClient(String serverControllerAddress, int serverPort, String homeDir) {
-        this(serverControllerAddress, serverPort, homeDir, new NioTransportProvider());
+        this(serverControllerAddress, serverPort, homeDir, new MissingTransportProvider());
     }
 
     protected HFXClient(String serverControllerAddress, int serverPort, String homeDir,
@@ -615,7 +614,7 @@ public abstract class HFXClient extends HFXService {
                                     throw new IOException("Data channel connect aborted");
                                 }
                                 return new StreamAttemptResult(rId, new TransferConnection(
-                                        rId, streamIdx, rail.name, rail.railType, sc.dataChannel()), null);
+                                        rId, streamIdx, rail.name, rail.railType, sc.dataChannel(), transportProvider), null);
                             } catch (Exception e) {
                                 closeQuietly(sc);
                                 return new StreamAttemptResult(rId, null, e);
@@ -774,7 +773,7 @@ public abstract class HFXClient extends HFXService {
                                     throw new IOException("Data channel connect aborted");
                                 }
                                 return new TransferConnection(
-                                        rId, streamIdx, rail.name, rail.railType, sc.dataChannel());
+                                        rId, streamIdx, rail.name, rail.railType, sc.dataChannel(), transportProvider);
                             } catch (Exception e) {
                                 closeQuietly(sc);
                                 if (isAdbRail(rail)) {

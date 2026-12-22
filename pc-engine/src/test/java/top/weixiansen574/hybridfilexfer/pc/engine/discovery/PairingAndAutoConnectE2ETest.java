@@ -56,6 +56,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.PairCallbackMessage;
 import top.weixiansen574.hybridfilexfer.core.protocol.PairUriCodec;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.protocol.SessionAuthProvider;
 import top.weixiansen574.hybridfilexfer.jdkcore.JdkReadFileCall;
 import top.weixiansen574.hybridfilexfer.jdkcore.JdkWriteFileCall;
@@ -85,6 +86,7 @@ public class PairingAndAutoConnectE2ETest {
     public TemporaryFolder tempFolder = new TemporaryFolder();
 
     private static final class AuthLoopbackServer extends AbstractHFXServer {
+        AuthLoopbackServer() { super(new NioTransportProvider()); }
         @Override
         protected ByteBuffer createBuffer(int size) {
             return ByteBuffer.allocateDirect(size);

@@ -235,6 +235,7 @@ public class Stage0CoreP0DefectBaselineTest {
     }
 
     private static final class Service extends HFXService {
+        Service() { super(new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider()); }
         private int ordinal;
         void prepare() { plannedLocalBufferCount = 4; connections = Collections.singletonList((TransferConnection) null); }
         void allocate() throws IOException { ensureTransferBuffersAllocated(); }
@@ -324,6 +325,7 @@ public class Stage0CoreP0DefectBaselineTest {
     }
 
     private static final class Server extends AbstractHFXServer {
+        Server() { super(new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider()); }
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocate(16); }
         @Override protected WriteFileCall createWriteFileCall(LinkedBlockingDeque<ByteBuffer> buffers, int count) {
             throw new AssertionError("unexpected writer");
@@ -335,7 +337,7 @@ public class Stage0CoreP0DefectBaselineTest {
     }
 
     private static final class Client extends HFXClient {
-        Client(int port) { super("127.0.0.1", port, "/"); }
+        Client(int port) { super("127.0.0.1", port, "/", new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider()); }
         @Override public ByteBuffer createBuffer(int size) { throw new AssertionError("lazy handshake must not allocate"); }
         @Override public long getAvailableMemoryMB() { return 64; }
         @Override protected boolean deleteLocalFile(String path) { return false; }

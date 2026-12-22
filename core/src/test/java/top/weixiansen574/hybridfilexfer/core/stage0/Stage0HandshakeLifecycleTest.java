@@ -22,6 +22,7 @@ import top.weixiansen574.hybridfilexfer.core.callback.ConnectServerCallback;
 import top.weixiansen574.hybridfilexfer.core.callback.ServerHandshakeCallback;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 
 /** Ordinary successful protocol setup, then lifecycle-only waiting/closing observations. */
 public class Stage0HandshakeLifecycleTest {
@@ -125,6 +126,7 @@ public class Stage0HandshakeLifecycleTest {
         return thread;
     }
     private static final class BareServer extends AbstractHFXServer {
+        BareServer() { super(new NioTransportProvider()); }
         final java.util.concurrent.atomic.AtomicInteger successes = new java.util.concurrent.atomic.AtomicInteger();
         final java.util.concurrent.atomic.AtomicInteger aborts = new java.util.concurrent.atomic.AtomicInteger();
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocate(4); }
@@ -136,7 +138,7 @@ public class Stage0HandshakeLifecycleTest {
         final CountDownLatch reached, release;
         final boolean dataHello, normal;
         Client(int port, CountDownLatch reached, CountDownLatch release, boolean dataHello, boolean normal) {
-            super("127.0.0.1", port, "sampling-home"); this.reached = reached; this.release = release;
+            super("127.0.0.1", port, "sampling-home", new NioTransportProvider()); this.reached = reached; this.release = release;
             this.dataHello = dataHello; this.normal = normal; setClientCapabilities(0); setRequestedAdbStreams(1);
         }
         @Override public ByteBuffer createBuffer(int size) {

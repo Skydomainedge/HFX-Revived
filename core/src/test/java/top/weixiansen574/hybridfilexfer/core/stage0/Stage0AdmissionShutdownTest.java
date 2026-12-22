@@ -288,6 +288,7 @@ public class Stage0AdmissionShutdownTest {
     }
 
     private static final class BareServer extends AbstractHFXServer {
+        BareServer() { super(new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider()); }
         volatile HandshakeTestSupport.Input input;
         @Override protected DataByteChannel createHandshakeChannel(SocketChannel socket) {
             input = new HandshakeTestSupport.Input(socket);

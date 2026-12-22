@@ -32,7 +32,6 @@ import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2Dtos;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.nio.DataByteChannel;
-import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel.ReadWait;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
@@ -41,7 +40,7 @@ public abstract class HFXService {
     protected final TransportProvider transportProvider;
 
     protected HFXService() {
-        this(new NioTransportProvider());
+        this(new MissingTransportProvider());
     }
 
     protected HFXService(TransportProvider transportProvider) {
@@ -52,7 +51,14 @@ public abstract class HFXService {
     }
 
     private TransportChannel transport(DataByteChannel channel) {
-        return channel == null ? null : transportProvider.adapt(channel.getChannel());
+        if (channel == null) {
+            return null;
+        }
+        TransportChannel adapted = transportProvider.adapt(channel.getChannel());
+        if (adapted == null) {
+            throw new IllegalStateException("Transport provider cannot adapt the requested channel");
+        }
+        return adapted;
     }
     public static final String CLIENT_HEADER = ProtocolConstants.MAGIC_CONTROL;
     public static final int VERSION_CODE = ProtocolConstants.VERSION_CODE;

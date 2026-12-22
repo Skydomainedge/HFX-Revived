@@ -409,7 +409,7 @@ public class PcEngineSidecarProcessE2ETest {
     }
 
     private static final class RunningServer implements AutoCloseable {
-        final AbstractHFXServer server = new AbstractHFXServer() {
+        final AbstractHFXServer server = new AbstractHFXServer(new top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider()) {
             @Override
             protected ByteBuffer createBuffer(int size) {
                 return ByteBuffer.allocateDirect(size);

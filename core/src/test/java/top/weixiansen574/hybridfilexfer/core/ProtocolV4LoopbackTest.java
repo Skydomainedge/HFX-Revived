@@ -50,6 +50,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.HmacAuth;
 import top.weixiansen574.hybridfilexfer.core.protocol.PairUriCodec;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.protocol.SessionAuthProvider;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -123,6 +124,7 @@ public class ProtocolV4LoopbackTest {
     }
 
     private static final class TestServer extends AbstractHFXServer {
+        TestServer() { super(new NioTransportProvider()); }
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override protected WriteFileCall createWriteFileCall(LinkedBlockingDeque<ByteBuffer> buffers, int dequeCount) {
             return new LocalTestWriteFileCall(buffers, dequeCount);
@@ -136,7 +138,7 @@ public class ProtocolV4LoopbackTest {
 
     private static class TestClient extends HFXClient {
         TestClient(String host, int port, String homeDir) {
-            super(host, port, homeDir);
+            super(host, port, homeDir, new NioTransportProvider());
         }
 
         @Override public ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }

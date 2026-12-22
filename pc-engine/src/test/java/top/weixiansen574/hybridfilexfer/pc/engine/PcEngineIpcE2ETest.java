@@ -66,6 +66,7 @@ import top.weixiansen574.hybridfilexfer.core.ipc.JsonRpcResponse;
 import top.weixiansen574.hybridfilexfer.core.ipc.SessionState;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.jdkcore.JdkReadFileCall;
 import top.weixiansen574.hybridfilexfer.jdkcore.JdkWriteFileCall;
 import top.weixiansen574.hybridfilexfer.pc.engine.adb.AdbManager;
@@ -91,6 +92,7 @@ public class PcEngineIpcE2ETest {
     public TemporaryFolder tempFolder = new TemporaryFolder();
 
     private static final class LoopbackHfxServer extends AbstractHFXServer {
+        LoopbackHfxServer() { super(new NioTransportProvider()); }
         @Override
         protected ByteBuffer createBuffer(int size) {
             return ByteBuffer.allocateDirect(size);

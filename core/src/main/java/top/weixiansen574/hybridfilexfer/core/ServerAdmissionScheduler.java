@@ -10,7 +10,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 
@@ -25,8 +24,7 @@ final class ServerAdmissionScheduler {
     ServerAdmissionScheduler(ServerSocketChannel listener, TransportProvider provider) {
         this.listener = listener;
         this.readiness = provider instanceof ServerAdmissionReadiness
-                ? (ServerAdmissionReadiness) provider
-                : new NioTransportProvider();
+                ? (ServerAdmissionReadiness) provider : null;
     }
 
     SocketChannel acceptControl() throws IOException {
@@ -39,6 +37,9 @@ final class ServerAdmissionScheduler {
 
     ServerAdmissionReadiness.Event awaitDataAdmission(ByteChannel controlSocket, long timeoutMs)
             throws IOException {
+        if (readiness == null) {
+            throw new IOException("Transport provider does not support server admission readiness");
+        }
         return readiness.awaitServerAdmission(listener, controlSocket, timeoutMs);
     }
 

@@ -51,6 +51,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.PairCallbackMessage;
 import top.weixiansen574.hybridfilexfer.core.protocol.PairUriCodec;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -89,6 +90,7 @@ public class AndroidPairingAndTrustedStoreTest {
     }
 
     private static final class LoopbackJvmServer extends AbstractHFXServer {
+        LoopbackJvmServer() { super(new NioTransportProvider()); }
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override protected WriteFileCall createWriteFileCall(LinkedBlockingDeque<ByteBuffer> buffers, int dequeCount) {
             return new WriteFileCall(buffers, dequeCount) {
@@ -119,7 +121,7 @@ public class AndroidPairingAndTrustedStoreTest {
 
     private static final class LoopbackJvmClient extends HFXClient {
         LoopbackJvmClient(String host, int port, String homeDir) {
-            super(host, port, homeDir);
+            super(host, port, homeDir, new NioTransportProvider());
         }
         @Override public ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override public long getAvailableMemoryMB() { return 256; }

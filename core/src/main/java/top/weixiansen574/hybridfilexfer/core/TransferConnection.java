@@ -5,7 +5,7 @@ import java.io.IOException;
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
 import top.weixiansen574.nio.DataByteChannel;
-import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
 
 public class TransferConnection {
@@ -14,6 +14,7 @@ public class TransferConnection {
     public final String iName;
     public final RailType railType;
     public final DataByteChannel channel;
+    private final TransportProvider transportProvider;
 
     private TrafficInfo currentTraffic;
     private TrafficInfo totalTraffic;
@@ -24,11 +25,17 @@ public class TransferConnection {
 
     public TransferConnection(int railId, int streamIndex, String iName, RailType railType,
                               DataByteChannel channel) {
+        this(railId, streamIndex, iName, railType, channel, null);
+    }
+
+    public TransferConnection(int railId, int streamIndex, String iName, RailType railType,
+                              DataByteChannel channel, TransportProvider transportProvider) {
         this.railId = railId;
         this.streamIndex = streamIndex;
         this.iName = iName;
         this.railType = railType != null ? railType : RailType.inferFromInterfaceName(iName);
         this.channel = channel;
+        this.transportProvider = transportProvider;
         this.currentTraffic = new TrafficInfo(iName);
         this.totalTraffic = new TrafficInfo(iName);
     }
@@ -74,7 +81,7 @@ public class TransferConnection {
     public void closeAbortively() {
         TransportChannel transport = channel.getChannel() instanceof TransportChannel
                 ? (TransportChannel) channel.getChannel()
-                : new NioTransportProvider().adapt(channel.getChannel());
+                : transportProvider == null ? null : transportProvider.adapt(channel.getChannel());
         if (transport != null) {
             transport.closeAbortively();
             return;

@@ -38,6 +38,7 @@ import top.weixiansen574.hybridfilexfer.core.callback.ServerHandshakeCallback;
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback;
 import top.weixiansen574.hybridfilexfer.core.protocol.ProtocolConstants;
 import top.weixiansen574.hybridfilexfer.core.protocol.RailType;
+import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -209,7 +210,7 @@ public class WifiDropAndDisconnectRecoveryTest {
         private final int wifiProxyPort;
 
         ProxyRoutingClient(String host, int port, String homeDir, int wifiProxyPort) {
-            super(host, port, homeDir);
+            super(host, port, homeDir, new NioTransportProvider());
             this.wifiProxyPort = wifiProxyPort;
         }
 
@@ -246,6 +247,7 @@ public class WifiDropAndDisconnectRecoveryTest {
     }
 
     private static final class LocalServer extends AbstractHFXServer {
+        LocalServer() { super(new NioTransportProvider()); }
         @Override protected ByteBuffer createBuffer(int size) { return ByteBuffer.allocateDirect(size); }
         @Override protected WriteFileCall createWriteFileCall(LinkedBlockingDeque<ByteBuffer> buffers, int dequeCount) {
             return new LocalWriteFileCall(buffers, dequeCount);

@@ -168,6 +168,34 @@ public class TransportSpiTest {
         }
     }
 
+    @Test
+    public void transferConnectionUsesInjectedProviderForAbortiveAdaptation() throws Exception {
+        NioTransportProvider nio = new NioTransportProvider();
+        AtomicReference<java.nio.channels.ByteChannel> adapted = new AtomicReference<>();
+        TransportProvider custom = new TransportProvider() {
+            @Override public TransportChannel open() throws IOException { return nio.open(); }
+            @Override public TransportChannel adapt(java.nio.channels.ByteChannel channel) {
+                adapted.set(channel);
+                return nio.adapt(channel);
+            }
+            @Override public void configureListener(java.nio.channels.NetworkChannel listener) {
+                nio.configureListener(listener);
+            }
+        };
+        try (ServerSocketChannel listener = ServerSocketChannel.open()) {
+            listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+            try (SocketChannel raw = SocketChannel.open(listener.getLocalAddress());
+                 SocketChannel peer = listener.accept()) {
+                TransferConnection connection = new TransferConnection(0, 0, "test",
+                        top.weixiansen574.hybridfilexfer.core.protocol.RailType.WIFI,
+                        new DataByteChannel(raw), custom);
+                connection.closeAbortively();
+                assertEquals(raw, adapted.get());
+                assertFalse(raw.isOpen());
+            }
+        }
+    }
+
     @Test(timeout = 3500)
     public void readinessWakeupRestoresBlockingAndWaitCloseDoesNotCloseConnection() throws Exception {
         try (Pair pair = new Pair(); TransportChannel.ReadWait wait = pair.channel.openReadWait()) {
