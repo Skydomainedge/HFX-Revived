@@ -1,57 +1,52 @@
 package top.weixiansen574.hybridfilexfer.core;
 
 import java.io.IOException;
-import java.nio.channels.ByteChannel;
-import java.nio.channels.NetworkChannel;
-import java.nio.channels.ServerSocketChannel;
-import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
-import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportListener;
 
 /** Owns accepted channels until core protocol handling publishes or rejects a handshake. */
 final class ServerAdmissionScheduler {
-    private final ServerSocketChannel listener;
-    private final ServerAdmissionReadiness readiness;
+    private final TransportListener listener;
     private final Object lock = new Object();
-    private final Set<SocketChannel> pending = new HashSet<>();
+    private final Set<TransportChannel> pending = new HashSet<>();
     private boolean cancelled;
 
-    ServerAdmissionScheduler(ServerSocketChannel listener, TransportProvider provider) {
+    ServerAdmissionScheduler(TransportListener listener) {
         this.listener = listener;
-        this.readiness = provider instanceof ServerAdmissionReadiness
-                ? (ServerAdmissionReadiness) provider : null;
     }
 
-    SocketChannel acceptControl() throws IOException {
+    TransportChannel acceptControl() throws IOException {
         return acceptAndOwn();
     }
 
-    SocketChannel acceptData() throws IOException {
+    TransportChannel acceptData() throws IOException {
         return acceptAndOwn();
     }
 
-    ServerAdmissionReadiness.Event awaitDataAdmission(ByteChannel controlSocket, long timeoutMs)
+    ServerAdmissionReadiness.Event awaitDataAdmission(TransportChannel controlSocket, long timeoutMs)
             throws IOException {
-        if (readiness == null) {
-            throw new IOException("Transport provider does not support server admission readiness");
-        }
-        return readiness.awaitServerAdmission(listener, controlSocket, timeoutMs);
+        requireActive();
+        ServerAdmissionReadiness.Event event = listener.awaitAdmission(controlSocket, timeoutMs);
+        requireActive();
+        return event;
     }
 
-    void forget(SocketChannel socket) {
+    void forget(TransportChannel socket) {
         synchronized (lock) {
             pending.remove(socket);
         }
     }
 
     /** Transfers all provisional socket ownership to the published core session. */
-    void publishAccepted() {
+    void publishAccepted() throws IOException {
         synchronized (lock) {
+            requireActive();
             pending.clear();
         }
     }
@@ -62,10 +57,15 @@ final class ServerAdmissionScheduler {
 
     void cancel() {
         closeSnapshot(true);
+        try {
+            listener.close();
+        } catch (IOException ignored) {
+        }
     }
 
-    private SocketChannel acceptAndOwn() throws IOException {
-        SocketChannel socket = listener.accept();
+    private TransportChannel acceptAndOwn() throws IOException {
+        requireActive();
+        TransportChannel socket = listener.accept();
         if (socket == null) {
             return null;
         }
@@ -80,7 +80,7 @@ final class ServerAdmissionScheduler {
     }
 
     private void closeSnapshot(boolean cancel) {
-        List<SocketChannel> sockets;
+        List<TransportChannel> sockets;
         synchronized (lock) {
             if (cancel) {
                 cancelled = true;
@@ -88,12 +88,20 @@ final class ServerAdmissionScheduler {
             sockets = new ArrayList<>(pending);
             pending.clear();
         }
-        for (SocketChannel socket : sockets) {
+        for (TransportChannel socket : sockets) {
             closeQuietly(socket);
         }
     }
 
-    private static void closeQuietly(SocketChannel socket) {
+    private void requireActive() throws IOException {
+        synchronized (lock) {
+            if (cancelled || !listener.isOpen()) {
+                throw new IOException("Server admission was cancelled");
+            }
+        }
+    }
+
+    private static void closeQuietly(TransportChannel socket) {
         try {
             socket.close();
         } catch (IOException ignored) {

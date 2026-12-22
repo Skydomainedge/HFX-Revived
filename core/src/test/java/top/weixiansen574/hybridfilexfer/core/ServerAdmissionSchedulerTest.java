@@ -21,18 +21,16 @@ public class ServerAdmissionSchedulerTest {
     public void cancellationClosesPendingSocketsAndRejectsLaterAccepts() throws Exception {
         try (ServerSocketChannel listener = listener();
              SocketChannel peer = SocketChannel.open()) {
-            ServerAdmissionScheduler scheduler = new ServerAdmissionScheduler(listener, new NioTransportProvider());
+            ServerAdmissionScheduler scheduler = new ServerAdmissionScheduler(
+                    new NioTransportProvider().adaptListener(listener));
             peer.connect(listener.getLocalAddress());
-            SocketChannel accepted = scheduler.acceptControl();
+            TransportChannel accepted = scheduler.acceptControl();
             assertTrue(accepted.isOpen());
 
             scheduler.cancel();
             assertFalse(accepted.isOpen());
-
-            try (SocketChannel laterPeer = SocketChannel.open()) {
-                laterPeer.connect(listener.getLocalAddress());
-                assertThrows(IOException.class, scheduler::acceptControl);
-            }
+            assertFalse(listener.isOpen());
+            assertThrows(IOException.class, scheduler::acceptControl);
         }
     }
 
@@ -40,9 +38,10 @@ public class ServerAdmissionSchedulerTest {
     public void publishedSocketOwnershipSurvivesAdmissionCleanup() throws Exception {
         try (ServerSocketChannel listener = listener();
              SocketChannel peer = SocketChannel.open()) {
-            ServerAdmissionScheduler scheduler = new ServerAdmissionScheduler(listener, new NioTransportProvider());
+            ServerAdmissionScheduler scheduler = new ServerAdmissionScheduler(
+                    new NioTransportProvider().adaptListener(listener));
             peer.connect(listener.getLocalAddress());
-            SocketChannel accepted = scheduler.acceptControl();
+            TransportChannel accepted = scheduler.acceptControl();
             scheduler.publishAccepted();
             scheduler.cancel();
             assertTrue(accepted.isOpen());
@@ -57,11 +56,10 @@ public class ServerAdmissionSchedulerTest {
             @Override public TransportChannel adapt(java.nio.channels.ByteChannel channel) { return null; }
             @Override public void configureListener(java.nio.channels.NetworkChannel listener) { }
         };
+        IOException error = assertThrows(IOException.class, provider::openListener);
+        assertTrue(error.getMessage().contains("does not support server listeners"));
         try (ServerSocketChannel listener = listener()) {
-            ServerAdmissionScheduler scheduler = new ServerAdmissionScheduler(listener, provider);
-            IOException error = assertThrows(IOException.class,
-                    () -> scheduler.awaitDataAdmission(null, 1));
-            assertTrue(error.getMessage().contains("does not support server admission readiness"));
+            assertThrows(IOException.class, () -> provider.adaptListener(listener));
         }
     }
 

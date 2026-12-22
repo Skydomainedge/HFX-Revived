@@ -3,8 +3,8 @@ package top.weixiansen574.hybridfilexfer.core;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.NetworkChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayList;
@@ -33,7 +33,9 @@ import top.weixiansen574.hybridfilexfer.core.protocol.SessionAuthProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
 import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportListener;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
+import top.weixiansen574.hybridfilexfer.core.transport.nio.NioServerCompatibility;
 import top.weixiansen574.nio.DataByteChannel;
 
 /**
@@ -53,7 +55,9 @@ public abstract class AbstractHFXServer extends HFXService {
         super(transportProvider);
     }
 
-    protected ServerSocketChannel serverSocketChannel;
+    /** Legacy caller-supplied listener only. Production listeners belong exclusively to ServerRun. */
+    @Deprecated
+    protected NetworkChannel serverSocketChannel;
     protected int remoteFileSystem;
     protected String remoteHomeDir;
     protected String connectedClientId;
@@ -69,7 +73,7 @@ public abstract class AbstractHFXServer extends HFXService {
     private static final class ServerRun {
         final Thread worker = Thread.currentThread();
         ServerAdmissionScheduler admission;
-        ServerSocketChannel listener;
+        TransportListener listener;
         boolean cancelled;
         boolean finished;
         boolean closing;
@@ -99,13 +103,22 @@ public abstract class AbstractHFXServer extends HFXService {
     }
 
     public int getBoundPort() {
-        ServerSocketChannel listener = serverSocketChannel;
+        TransportListener listener;
+        synchronized (serverLifecycleLock) {
+            listener = serverRun != null ? serverRun.listener : null;
+        }
+        if (listener == null && serverSocketChannel != null) {
+            try {
+                listener = transportProvider.adaptListener(serverSocketChannel);
+            } catch (IOException e) {
+                return -1;
+            }
+        }
         if (listener == null || !listener.isOpen()) {
             return -1;
         }
         try {
-            InetSocketAddress address = (InetSocketAddress) listener.getLocalAddress();
-            return address != null ? address.getPort() : -1;
+            return listener.localPort();
         } catch (IOException e) {
             return -1;
         }
@@ -146,6 +159,11 @@ public abstract class AbstractHFXServer extends HFXService {
         return transportProvider.adapt(socket).dataChannel();
     }
 
+    /** Abstract production path; the NIO boundary alone invokes the legacy socket hook. */
+    protected DataByteChannel createHandshakeChannel(TransportChannel socket) {
+        return NioServerCompatibility.handshakeChannel(socket, this::createHandshakeChannel);
+    }
+
     public void startServer(int port,
                             List<ServerNetInterface> interfaceList,
                             int localBufferCount,
@@ -184,20 +202,17 @@ public abstract class AbstractHFXServer extends HFXService {
     private void startServerRun(ServerRun run, int port, List<ServerNetInterface> interfaceList,
                                 int localBufferCount, int remoteBufferCount,
                                 ServerHandshakeCallback callback) throws IOException {
-        ServerSocketChannel ssc = null;
+        TransportListener ssc = transportProvider.openListener();
         try {
-            ssc = ServerSocketChannel.open();
             synchronized (serverLifecycleLock) {
                 if (run.cancelled) {
                     closeQuietly(ssc);
                     throw new IOException("Server startup cancelled");
                 }
                 run.listener = ssc;
-                run.admission = new ServerAdmissionScheduler(ssc, transportProvider);
-                this.serverSocketChannel = ssc;
+                run.admission = new ServerAdmissionScheduler(ssc);
             }
-            transportProvider.configureListener(ssc);
-            ssc.bind(new InetSocketAddress(port));
+            ssc.bind(port);
         } catch (IOException e) {
             closeQuietly(ssc);
             synchronized (serverLifecycleLock) {
@@ -210,7 +225,7 @@ public abstract class AbstractHFXServer extends HFXService {
         callback.onServerStarted();
 
         while (true) {
-            SocketChannel controlSocket = run.admission.acceptControl();
+            TransportChannel controlSocket = run.admission.acceptControl();
             DataByteChannel ctrl = null;
             List<TransferConnection> dataConns = null;
             boolean committed = false;
@@ -454,7 +469,7 @@ public abstract class AbstractHFXServer extends HFXService {
             @Override
             public void onLoopExit(Throwable error) {
                 closeQuietly(ctChannel);
-                closeQuietly(serverSocketChannel);
+                closeServerSocket();
                 closeConnections(connections);
                 freeBuffers();
                 if (peerLoopExitNotified.compareAndSet(false, true)) {
@@ -507,7 +522,7 @@ public abstract class AbstractHFXServer extends HFXService {
 
     private void handlePeerShutdown(ClientCallBack peerCallback) {
         closeQuietly(ctChannel);
-        closeQuietly(serverSocketChannel);
+        closeServerSocket();
         closeConnections(connections);
         freeBuffers();
         if (peerCallback != null && peerLoopExitNotified.compareAndSet(false, true)) {
@@ -589,14 +604,28 @@ public abstract class AbstractHFXServer extends HFXService {
             int totalStreams,
             byte[] sessionToken,
             ServerHandshakeCallback callback) throws IOException {
-        return acceptDataChannelsDecoupled(new ServerAdmissionScheduler(ssc, transportProvider), ssc,
-                controlSocket, ctrl, interfaceList, streamCounts, totalStreams, sessionToken, callback);
+        TransportListener listener = transportProvider.adaptListener(ssc);
+        TransportChannel control = transportProvider.adapt(controlSocket);
+        if (control == null) {
+            throw new IOException("Transport provider does not support control adoption");
+        }
+        ServerAdmissionScheduler admission = new ServerAdmissionScheduler(listener);
+        try {
+            DecoupledAcceptOutcome outcome = acceptDataChannelsDecoupled(admission, listener,
+                    control, ctrl, interfaceList, streamCounts, totalStreams, sessionToken, callback);
+            if (outcome != null) {
+                admission.publishAccepted();
+            }
+            return outcome;
+        } finally {
+            admission.closePending();
+        }
     }
 
     private DecoupledAcceptOutcome acceptDataChannelsDecoupled(
             ServerAdmissionScheduler admission,
-            ServerSocketChannel ssc,
-            SocketChannel controlSocket,
+            TransportListener ssc,
+            TransportChannel controlSocket,
             DataByteChannel ctrl,
             List<ServerNetInterface> interfaceList,
             int[] streamCounts,
@@ -626,13 +655,13 @@ public abstract class AbstractHFXServer extends HFXService {
                     break;
                 }
                 if (admissionEvent == ServerAdmissionReadiness.Event.LISTENER_READY) {
-                    SocketChannel dataSc = admission.acceptData();
+                    TransportChannel dataSc = admission.acceptData();
                     if (dataSc == null) {
                         continue;
                     }
                     boolean socketHandedOff = false;
                     try {
-                        TransportChannel dataTransport = transportProvider.adapt(dataSc);
+                        TransportChannel dataTransport = dataSc;
                         DataChannelHandshake.DataHello hello =
                                 DataChannelRegistration.readClientHelloWithTimeout(
                                         dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
@@ -650,7 +679,6 @@ public abstract class AbstractHFXServer extends HFXService {
                             closeQuietly(dataSc);
                             continue;
                         }
-                        dataSc.configureBlocking(true);
                         DataChannelRegistration.writeServerAck(dataTransport, true);
 
                         ServerNetInterface rail = interfaceList.get(hello.railId);
@@ -740,8 +768,8 @@ public abstract class AbstractHFXServer extends HFXService {
 
     private List<TransferConnection> acceptDataChannelsParallel(
             ServerAdmissionScheduler admission,
-            ServerSocketChannel ssc,
-            SocketChannel controlSocket,
+            TransportListener ssc,
+            TransportChannel controlSocket,
             DataByteChannel ctrl,
             List<ServerNetInterface> interfaceList,
             int[] streamCounts,
@@ -782,13 +810,13 @@ public abstract class AbstractHFXServer extends HFXService {
                 if (admissionEvent != ServerAdmissionReadiness.Event.LISTENER_READY) {
                     continue;
                 }
-                SocketChannel dataSc = admission.acceptData();
+                TransportChannel dataSc = admission.acceptData();
                 if (dataSc == null) {
                     continue;
                 }
                 boolean socketHandedOff = false;
                 try {
-                    TransportChannel dataTransport = transportProvider.adapt(dataSc);
+                    TransportChannel dataTransport = dataSc;
                     DataChannelHandshake.DataHello hello = DataChannelRegistration.readClientHelloWithTimeout(
                             dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
                     boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
@@ -804,7 +832,6 @@ public abstract class AbstractHFXServer extends HFXService {
                         }
                         continue;
                     }
-                    dataSc.configureBlocking(true);
                     DataChannelRegistration.writeServerAck(dataTransport, true);
 
                     ServerNetInterface rail = interfaceList.get(hello.railId);
@@ -887,7 +914,7 @@ public abstract class AbstractHFXServer extends HFXService {
         }
     }
 
-    private static void requireOpenListener(ServerSocketChannel listener) throws IOException {
+    private static void requireOpenListener(TransportListener listener) throws IOException {
         if (!listener.isOpen()) {
             throw new IOException("Server handshake cancelled");
         }
@@ -914,6 +941,7 @@ public abstract class AbstractHFXServer extends HFXService {
                 run.admission.cancel();
             }
         }
+        closeQuietly(serverSocketChannel);
     }
 
     public boolean sendFilesToRemote(final List<RemoteFile> files, final Directory localDir, final Directory remoteDir,
@@ -1024,7 +1052,6 @@ public abstract class AbstractHFXServer extends HFXService {
             if (run == null) {
                 // Adapters may own service resources without having called startServer.
                 run = new ServerRun();
-                run.listener = serverSocketChannel;
                 run.finished = true;
                 serverRun = run;
             }
@@ -1037,6 +1064,7 @@ public abstract class AbstractHFXServer extends HFXService {
         try {
             // Close I/O first: neither a peer nor an interrupt is needed to release reads.
             closeQuietly(run.listener);
+            closeQuietly(serverSocketChannel);
             if (run.admission != null) {
                 run.admission.cancel();
             }

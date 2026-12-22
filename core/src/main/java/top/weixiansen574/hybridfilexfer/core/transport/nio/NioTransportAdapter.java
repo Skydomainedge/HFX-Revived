@@ -16,6 +16,7 @@ import java.nio.channels.SocketChannel;
 
 import top.weixiansen574.hybridfilexfer.core.transport.ServerAdmissionReadiness;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportListener;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
 
@@ -26,6 +27,90 @@ public final class NioTransportAdapter implements TransportProvider, ServerAdmis
         SocketChannel socket = SocketChannel.open();
         NioSocketTuner.tune(socket);
         return new Connection(socket);
+    }
+
+    @Override
+    public TransportListener openListener() throws IOException {
+        ServerSocketChannel server = ServerSocketChannel.open();
+        try {
+            NioSocketTuner.tuneServerSocket(server);
+            return new Listener(server);
+        } catch (RuntimeException | Error failure) {
+            server.close();
+            throw failure;
+        }
+    }
+
+    @Override
+    public TransportListener adaptListener(NetworkChannel listener) throws IOException {
+        if (listener instanceof ServerSocketChannel server) {
+            return new Listener(server);
+        }
+        throw new IOException("NIO listener adoption requires a server socket channel");
+    }
+
+    private static final class Listener implements TransportListener {
+        private final ServerSocketChannel server;
+        private final NioServerAdmissionScheduler readiness = new NioServerAdmissionScheduler();
+
+        Listener(ServerSocketChannel server) {
+            this.server = server;
+        }
+
+        @Override
+        public void bind(int port) throws IOException {
+            server.bind(new InetSocketAddress(port));
+        }
+
+        @Override
+        public int localPort() throws IOException {
+            return server.getLocalAddress() instanceof InetSocketAddress address ? address.getPort() : -1;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return server.isOpen();
+        }
+
+        @Override
+        public TransportChannel accept() throws IOException {
+            SocketChannel socket = server.accept();
+            if (socket == null) {
+                return null;
+            }
+            try {
+                socket.configureBlocking(true);
+                NioSocketTuner.tune(socket);
+                return new Connection(socket);
+            } catch (IOException | RuntimeException | Error failure) {
+                socket.close();
+                throw failure;
+            }
+        }
+
+        @Override
+        public ServerAdmissionReadiness.Event awaitAdmission(TransportChannel control, long timeoutMs)
+                throws IOException {
+            if (!(control instanceof Connection connection)) {
+                throw new IOException("NIO admission requires a control connection from this adapter");
+            }
+            return readiness.awaitOwned(server, connection.socket, timeoutMs);
+        }
+
+        @Override
+        public void close() throws IOException {
+            readiness.cancel();
+            server.close();
+        }
+    }
+
+    /** Only this adapter can unwrap its connection for the historical protected handshake hook. */
+    public static DataByteChannel legacyHandshakeChannel(TransportChannel channel,
+            NioServerCompatibility.HandshakeFactory factory) {
+        if (channel instanceof Connection connection) {
+            return factory.wrap(connection.socket);
+        }
+        return channel.dataChannel();
     }
 
     @Override

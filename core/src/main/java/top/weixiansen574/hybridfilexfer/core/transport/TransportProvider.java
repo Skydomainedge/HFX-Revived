@@ -8,6 +8,16 @@ import java.nio.channels.NetworkChannel;
 public interface TransportProvider {
     TransportChannel open() throws IOException;
 
+    /** Server capability is explicit; client-only providers never select an implicit transport. */
+    default TransportListener openListener() throws IOException {
+        throw new IOException("Transport provider does not support server listeners");
+    }
+
+    /** Compatibility only: borrows a caller-supplied listener, without creating or binding one. */
+    default TransportListener adaptListener(NetworkChannel listener) throws IOException {
+        throw new IOException("Transport provider does not support listener adoption");
+    }
+
     /** Returns null for channels without the platform readiness capability. */
     TransportChannel adapt(ByteChannel channel);
 

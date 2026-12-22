@@ -16,6 +16,16 @@ public final class NioTransportProvider implements TransportProvider, ServerAdmi
     }
 
     @Override
+    public TransportListener openListener() throws IOException {
+        return delegate.openListener();
+    }
+
+    @Override
+    public TransportListener adaptListener(NetworkChannel listener) throws IOException {
+        return delegate.adaptListener(listener);
+    }
+
+    @Override
     public TransportChannel adapt(ByteChannel channel) {
         return delegate.adapt(channel);
     }
