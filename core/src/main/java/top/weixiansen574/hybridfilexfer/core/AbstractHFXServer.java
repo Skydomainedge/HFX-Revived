@@ -599,93 +599,66 @@ public abstract class AbstractHFXServer extends HFXService {
         try {
             int accepted = 0;
             long deadline = System.currentTimeMillis() + ProtocolConstants.DATA_HANDSHAKE_TIMEOUT_MS;
-            Selector selector = Selector.open();
-            try {
-                ssc.configureBlocking(false);
-                controlSocket.configureBlocking(false);
-                ssc.register(selector, SelectionKey.OP_ACCEPT);
-                controlSocket.register(selector, SelectionKey.OP_READ);
-
-                while (accepted < totalStreams) {
-                    requireOpenListener(ssc);
-                    long remaining = deadline - System.currentTimeMillis();
-                    if (remaining <= 0) {
-                        callback.onAcceptFailed("timeout");
-                        return null;
+            while (accepted < totalStreams) {
+                requireOpenListener(ssc);
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    callback.onAcceptFailed("timeout");
+                    return null;
+                }
+                TransportProvider.ServerAdmissionEvent admissionEvent = transportProvider.awaitServerAdmission(
+                        ssc, controlSocket, Math.min(remaining, 250));
+                if (admissionEvent == TransportProvider.ServerAdmissionEvent.CONTROL_READY) {
+                    break;
+                }
+                if (admissionEvent == TransportProvider.ServerAdmissionEvent.LISTENER_READY) {
+                    SocketChannel dataSc = ssc.accept();
+                    if (dataSc == null) {
+                        continue;
                     }
-                    selector.select(Math.min(remaining, 250));
-                    Set<SelectionKey> keys = selector.selectedKeys();
-                    boolean controlReadable = false;
-                    for (SelectionKey key : keys) {
-                        if (key.isValid() && key.isReadable() && key.channel() == controlSocket) {
-                            controlReadable = true;
-                            break;
-                        }
-                    }
-                    if (controlReadable) {
-                        keys.clear();
-                        break;
-                    }
-
-                    Iterator<SelectionKey> it = keys.iterator();
-                    while (it.hasNext()) {
-                        SelectionKey key = it.next();
-                        it.remove();
-                        if (!key.isValid()) {
+                    boolean socketHandedOff = false;
+                    try {
+                        ownPendingSocket(ssc, dataSc);
+                        TransportChannel dataTransport = transportProvider.adapt(dataSc);
+                        DataChannelHandshake.DataHello hello =
+                                DataChannelRegistration.readClientHelloWithTimeout(
+                                        dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
+                        boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
+                                && hello.railId >= 0
+                                && hello.railId < interfaceList.size()
+                                && hello.streamIndex >= 0
+                                && hello.streamIndex < streamCounts[hello.railId]
+                                && slots[hello.railId][hello.streamIndex] == null;
+                        if (!valid) {
+                            try {
+                                DataChannelRegistration.writeServerAck(dataTransport, false);
+                            } catch (IOException ignored) {
+                            }
+                            closeQuietly(dataSc);
                             continue;
                         }
-                        if (key.isAcceptable() && key.channel() == ssc) {
-                            SocketChannel dataSc = ssc.accept();
-                            if (dataSc == null) {
-                                continue;
-                            }
-                            boolean socketHandedOff = false;
-                            try {
-                                ownPendingSocket(ssc, dataSc);
-                                TransportChannel dataTransport = transportProvider.adapt(dataSc);
-                                DataChannelHandshake.DataHello hello =
-                                        DataChannelRegistration.readClientHelloWithTimeout(
-                                                dataTransport, ProtocolConstants.DATA_HELLO_READ_TIMEOUT_MS);
-                                boolean valid = DataChannelHandshake.tokenMatches(sessionToken, hello.sessionToken)
-                                        && hello.railId >= 0
-                                        && hello.railId < interfaceList.size()
-                                        && hello.streamIndex >= 0
-                                        && hello.streamIndex < streamCounts[hello.railId]
-                                        && slots[hello.railId][hello.streamIndex] == null;
-                                if (!valid) {
-                                    try {
-                                        DataChannelRegistration.writeServerAck(dataTransport, false);
-                                    } catch (IOException ignored) {
-                                    }
-                                    closeQuietly(dataSc);
-                                    continue;
-                                }
-                                dataSc.configureBlocking(true);
-                                DataChannelRegistration.writeServerAck(dataTransport, true);
+                        dataSc.configureBlocking(true);
+                        DataChannelRegistration.writeServerAck(dataTransport, true);
 
-                                ServerNetInterface rail = interfaceList.get(hello.railId);
-                                slots[hello.railId][hello.streamIndex] = new TransferConnection(
-                                        hello.railId,
-                                        hello.streamIndex,
-                                        rail.name,
-                                        rail.railType,
-                                        dataTransport.dataChannel());
-                                socketHandedOff = true;
-                                accepted++;
-                                callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);
-                            } catch (IOException e) {
-                                closeQuietly(dataSc);
-                            } finally {
-                                if (!socketHandedOff) {
-                                    closeQuietly(dataSc);
-                                    forgetPendingSocket(ssc, dataSc);
-                                }
-                            }
+                        ServerNetInterface rail = interfaceList.get(hello.railId);
+                        slots[hello.railId][hello.streamIndex] = new TransferConnection(
+                                hello.railId,
+                                hello.streamIndex,
+                                rail.name,
+                                rail.railType,
+                                dataTransport.dataChannel());
+                        socketHandedOff = true;
+                        accepted++;
+                        callback.onRailAccepted(rail.name, hello.railId, hello.streamIndex, streamCounts[hello.railId]);
+                    } catch (IOException e) {
+                        closeQuietly(dataSc);
+                    } finally {
+                        if (!socketHandedOff) {
+                            closeQuietly(dataSc);
+                            forgetPendingSocket(ssc, dataSc);
                         }
                     }
                 }
-            } finally {
-                restoreBlocking(ssc, controlSocket, selector);
             }
 
             boolean commitOk;

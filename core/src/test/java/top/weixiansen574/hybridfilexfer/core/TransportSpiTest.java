@@ -20,6 +20,7 @@ import top.weixiansen574.hybridfilexfer.core.protocol.DataChannelHandshake;
 import top.weixiansen574.hybridfilexfer.core.transport.DataChannelRegistration;
 import top.weixiansen574.hybridfilexfer.core.transport.NioTransportProvider;
 import top.weixiansen574.hybridfilexfer.core.transport.TransportChannel;
+import top.weixiansen574.hybridfilexfer.core.transport.TransportProvider;
 import top.weixiansen574.nio.DataByteChannel;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -189,6 +190,28 @@ public class TransportSpiTest {
             assertTrue(pair.channel.isOpen());
             pair.channel.write(ByteBuffer.wrap(new byte[]{42}));
             assertEquals(1, pair.peer.read(ByteBuffer.allocate(1)));
+        }
+    }
+
+    @Test(timeout = 3500)
+    public void serverAdmissionSchedulerReportsDataAndControlReadinessAndRestoresBlocking() throws Exception {
+        NioTransportProvider provider = new NioTransportProvider();
+        try (Pair pair = new Pair();
+             ServerSocketChannel listener = ServerSocketChannel.open();
+             SocketChannel dataClient = SocketChannel.open()) {
+            listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+            dataClient.connect(listener.getLocalAddress());
+            pair.peer.write(ByteBuffer.wrap(new byte[]{1}));
+            assertEquals(TransportProvider.ServerAdmissionEvent.CONTROL_READY,
+                    provider.awaitServerAdmission(listener, pair.raw, 500));
+            assertTrue(listener.isBlocking());
+            assertTrue(pair.raw.isBlocking());
+
+            assertEquals(1, pair.raw.read(ByteBuffer.allocate(1)));
+            assertEquals(TransportProvider.ServerAdmissionEvent.LISTENER_READY,
+                    provider.awaitServerAdmission(listener, pair.raw, 500));
+            assertTrue(listener.isBlocking());
+            assertTrue(pair.raw.isBlocking());
         }
     }
 

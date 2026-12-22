@@ -44,6 +44,13 @@ public final class NioTransportProvider implements TransportProvider {
         }
     }
 
+    @Override
+    public ServerAdmissionEvent awaitServerAdmission(NetworkChannel listener,
+                                                      ByteChannel controlSocket,
+                                                      long timeoutMs) throws IOException {
+        return NioServerAdmissionScheduler.await(listener, controlSocket, timeoutMs);
+    }
+
     private static final class Connection implements TransportChannel {
         private final SocketChannel socket;
 
