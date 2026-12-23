@@ -2,13 +2,11 @@
 
 All AI agents and automated tools operating in this repository MUST obey the following hard engineering, release, Git, and architectural constraints. Any request that contradicts these rules requires explicit human sign-off and a documented exception.
 
-## Current a1 build and handoff policy (2026-12-22)
+## Local verification
 
-Stage 1 is open for individually authorized milestones. Preserve existing dirty tests and prior evidence. P0-06 closed with 41/44 evidence coverage. Retain the outstanding integration regressions for auth response, same-socket pre-rail boolean and Android production consumption.
+Run `python -B scripts/hfx_gate.py --mode full` from the repository root. The gate must exit with code 0. Consult `scripts/gate-policy.properties` for the Java release and Android SDK requirements.
 
-Use `python -B scripts/hfx_gate.py --mode full` (or the workspace `hfx_verify.py --profile lightweight --repo <this tree> --mode full`). It runs real builds, unit tests, Android Lint and deterministic static gates; every failure remains nonzero. Read-only review may classify existing failures, never convert them into a green product gate. Commit plus reproducible CLI and a one-screen handoff replace new evidence packages, manual hash lists and receipts. No devices, cloud CI execution, push, PR, merge or release are authorized by PR-0.
-
-Use `scripts/gate-policy.properties` and the matching Gradle declarations. Core requires Java 17 or newer and currently targets release 17 (class major 61). PC targets release 21. Android min/target/compile SDKs are 34/36/37. Historical PR-0 version tables do not govern current builds. Keep security, module, lifecycle and single-window boundaries. Use the workspace lightweight profile for both fast and full checks.
+`config/checkstyle/checkstyle.xml` is an optional rule set for the CheckStyle-IDEA plugin in IntelliJ IDEA and Android Studio. Checkstyle findings do not block `hfx_gate.py` or CI.
 
 ## 1. Release & Binary Publishing Hard Red Lines
 - **NEVER run `gh release create`, `gh release upload`, `gh release edit`, or manually upload locally built APKs, JARs, EXEs, or ZIPs to GitHub Releases.**

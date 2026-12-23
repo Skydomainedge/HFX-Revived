@@ -12,7 +12,7 @@
   - `fix/<scope>-<topic>`：缺陷修复
   - `refactor/<scope>-<topic>`：模块解耦与架构重构
   - `chore/<topic>` / `ci/<topic>` / `docs/<topic>`：工程治理、CI/CD 与文档
-- **自动化云端验证**。启用 GitHub Rulesets 并配置仅限本仓库的 PAT 后，经授权的自动化仅可通过工作区的 `hfx_ci_triage.py push-ci --execute` 推送到 `origin` 的 `ci/*` 分支。提交 PR、审阅并合入 `main`，以及正式标签与发布，均由维护者按治理流程处理。
+- **分支保护与 PR 审阅**。贡献者从工作分支向 `main` 提交 PR。维护者按分支保护规则完成审阅，确认所有必需的状态检查通过后方可合入。
 - **严禁绕过检查与破坏历史**：
   - 严禁使用 `git push --no-verify` 绕过校验钩子；
   - 严禁对 `main` 或已发布的 `v*.*.*` 标签执行 `git push --force` / `--force-with-lease` 或删除操作；
@@ -41,7 +41,7 @@
 
 ## 3. 提交 PR 前的本地校验命令
 
-请在发起 PR 前在仓库根目录（`HybridFileXfer/`）执行与本次改动对应的本地验证：
+发起 PR 前，请在仓库根目录运行与本次改动对应的本地验证命令。
 
 ```powershell
 # 1. 一键本地格式校验与工程治理审计（YAML / Java / XML / 脚本 / .NET 风格与分析器 / Release 模板）
