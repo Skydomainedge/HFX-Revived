@@ -1,0 +1,80 @@
+package top.weixiansen574.hybridfilexfer.core.stage0;
+
+import java.io.File;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Java 8 source; reflection keeps the optional host JFR API outside core linkage. */
+final class Stage0MonitorRecording implements AutoCloseable {
+    private final Object recording;
+    private final File destination;
+    final Map<String, List<Double>> monitorMicros = new LinkedHashMap<>();
+    Stage0MonitorRecording(File directory) throws Exception {
+        destination = new File(directory, "monitor-events.jfr");
+        if (Stage0BenchmarkSupport.FULL) {
+            Class<?> type = Class.forName("jdk.jfr.Recording");
+            recording = type.getConstructor().newInstance();
+            Map<String, String> settings = new LinkedHashMap<>();
+            settings.put("jdk.JavaMonitorEnter#enabled", "true");
+            settings.put("jdk.JavaMonitorEnter#threshold", "0 ns");
+            settings.put("jdk.JavaMonitorEnter#stackTrace", "true");
+            type.getMethod("setSettings", Map.class).invoke(recording, settings);
+            type.getMethod("start").invoke(recording);
+        } else recording = null;
+        monitorMicros.put("WriteFileCall", new ArrayList<Double>());
+        monitorMicros.put("TransferConnection", new ArrayList<Double>());
+        monitorMicros.put("IpcV2ContractEngine", new ArrayList<Double>());
+    }
+
+    void stop() throws Exception {
+        if (recording == null) return;
+        Class<?> type = recording.getClass();
+        type.getMethod("stop").invoke(recording);
+        type.getMethod("dump", java.nio.file.Path.class).invoke(recording, destination.toPath());
+        Class<?> fileType = Class.forName("jdk.jfr.consumer.RecordingFile");
+        Object file = fileType.getConstructor(java.nio.file.Path.class).newInstance(destination.toPath());
+        Method more = fileType.getMethod("hasMoreEvents"), read = fileType.getMethod("readEvent");
+        Class<?> eventType = Class.forName("jdk.jfr.consumer.RecordedEvent");
+        Method stack = eventType.getMethod("getStackTrace"), duration = eventType.getMethod("getDuration");
+        try {
+            while ((Boolean) more.invoke(file)) {
+                Object event = read.invoke(file), trace = stack.invoke(event);
+                if (trace == null) continue;
+                Object frames = trace.getClass().getMethod("getFrames").invoke(trace);
+                String owner = null;
+                for (Object frame : (List<?>) frames) {
+                    Object method = frame.getClass().getMethod("getMethod").invoke(frame);
+                    Object declaring = method.getClass().getMethod("getType").invoke(method);
+                    String name = (String) declaring.getClass().getMethod("getName").invoke(declaring);
+                    for (String candidate : monitorMicros.keySet()) {
+                        if (name.endsWith("." + candidate)) { owner = candidate; break; }
+                    }
+                    if (owner != null) break;
+                }
+                if (owner != null) {
+                    Object elapsed = duration.invoke(event);
+                    long nanos = (Long) elapsed.getClass().getMethod("toNanos").invoke(elapsed);
+                    monitorMicros.get(owner).add(nanos / 1000.0);
+                }
+            }
+        } finally { fileType.getMethod("close").invoke(file); }
+    }
+
+    Map<String, Object> measurements(double elapsedMs) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (Map.Entry<String, List<Double>> entry : monitorMicros.entrySet()) {
+            double sum = 0; for (double micros : entry.getValue()) sum += micros;
+            result.put(entry.getKey(), Stage0BenchmarkSupport.map("event_count", entry.getValue().size(),
+                    "raw_samples_us", entry.getValue(), "aggregate_blocked_thread_time_percent_of_wall", sum / (elapsedMs * 10),
+                    "note", "JFR contended monitor enter durations, summed across threads; may exceed 100%"));
+        }
+        return result;
+    }
+
+    @Override public void close() throws Exception {
+        if (recording != null) recording.getClass().getMethod("close").invoke(recording);
+    }
+}

@@ -1,0 +1,67 @@
+package top.weixiansen574.hybridfilexfer.core.stage0;
+
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.concurrent.CountDownLatch;
+import org.junit.Assert;
+import top.weixiansen574.hybridfilexfer.core.HFXClient;
+import top.weixiansen574.hybridfilexfer.core.HFXService;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcJson;
+import top.weixiansen574.hybridfilexfer.core.ipc.IpcV2ContractEngine;
+import top.weixiansen574.hybridfilexfer.core.ipc.SessionState;
+
+/** Full-run-only adapter to the production PC dispatcher carried by the Shadow JAR.
+ * The fixture mirrors the live session's active file calls into a JDK client so cancellation
+ * reaches real transfer workers. No PC classes are linked into the Java 8 core test output.
+ */
+final class Stage0PcControlBridge implements AutoCloseable {
+    private final Object runtime, dispatcher, adapter;
+    private final Class<?> runtimeType;
+    private final Method dispatch;
+    final IpcV2ContractEngine contract;
+    private int sequence;
+
+    Stage0PcControlBridge(File root, CountDownLatch entered, CountDownLatch release) throws Exception {
+        runtimeType = Class.forName("top.weixiansen574.hybridfilexfer.pc.engine.PcEngineRuntime");
+        Class<?> configType = Class.forName(runtimeType.getName() + "$EngineConfig");
+        Object config = configType.getConstructor().newInstance();
+        configType.getField("enableMdns").set(config, false);
+        configType.getField("deviceId").set(config, "stage0-control-benchmark");
+        configType.getField("trustedPeersPath").set(config, new File(root, "private-peers.json").toPath());
+        configType.getField("qrTempDir").set(config, new File(root, "private-qr").toPath());
+        runtime = runtimeType.getConstructor(configType).newInstance(config);
+        Class<?> dispatcherType = Class.forName("top.weixiansen574.hybridfilexfer.pc.engine.ipc.JsonRpcDispatcher");
+        dispatcher = dispatcherType.getConstructor(runtimeType).newInstance(runtime);
+        dispatch = dispatcherType.getMethod("dispatchLine", String.class);
+        Class<?> sinkType = Class.forName(dispatcherType.getName() + "$EventSink");
+        Object sink = Proxy.newProxyInstance(sinkType.getClassLoader(), new Class<?>[] {sinkType}, (proxy, method, args) -> {
+            entered.countDown();
+            try { release.await(); } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+            return null;
+        });
+        dispatcherType.getMethod("addSubscriber", sinkType).invoke(dispatcher, sink);
+        contract = (IpcV2ContractEngine) runtimeType.getMethod("getContractEngine").invoke(runtime);
+        Class<?> adapterType = Class.forName("top.weixiansen574.hybridfilexfer.jdkcore.JdkHFXClient");
+        adapter = adapterType.getConstructor(String.class, int.class, String.class).newInstance("127.0.0.1", 1, root.getAbsolutePath());
+    }
+
+    void mirrorActiveCalls(HFXClient live) throws Exception {
+        for (String name : new String[] {"connections", "ctChannel", "activeReadFileCall", "activeWriteFileCall",
+                "activeReadThread", "activeTransferThreads", "activeTransferControlSelector"}) {
+            Field field = HFXService.class.getDeclaredField(name); field.setAccessible(true); field.set(adapter, field.get(live));
+        }
+        Field active = runtimeType.getDeclaredField("activeClient"); active.setAccessible(true); active.set(runtime, adapter);
+        Field state = runtimeType.getDeclaredField("state"); state.setAccessible(true); state.set(runtime, SessionState.TRANSFERRING);
+    }
+
+    void rpc(String method) throws Exception {
+        Object response = dispatch.invoke(dispatcher, "{\"jsonrpc\":\"2.0\",\"id\":" + ++sequence + ",\"method\":\"" + method + "\"}");
+        String frame = (String) response.getClass().getMethod("toJsonLine").invoke(response);
+        com.google.gson.JsonObject parsed = IpcJson.fromJson(frame, com.google.gson.JsonObject.class);
+        Assert.assertFalse("Production dispatcher returned error", parsed.has("error"));
+    }
+
+    @Override public void close() throws Exception { runtimeType.getMethod("shutdown").invoke(runtime); }
+}
