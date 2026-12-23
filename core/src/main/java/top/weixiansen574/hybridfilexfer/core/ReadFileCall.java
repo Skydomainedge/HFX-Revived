@@ -1,6 +1,8 @@
 package top.weixiansen574.hybridfilexfer.core;
 
 import java.io.EOFException;
+import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.List;
@@ -52,9 +54,6 @@ public abstract class ReadFileCall implements Callable<Void> {
                 if (stopped) {
                     return null;
                 }
-                if (!fileExists(file.getPath())) {
-                    continue;
-                }
                 readToDeque(file);
                 if (file.isDirectory()) {
                     listFilesAndRead(file);
@@ -78,20 +77,16 @@ public abstract class ReadFileCall implements Callable<Void> {
 
     private void listFilesAndRead(RemoteFile folder) throws Exception {
         List<RemoteFile> childFiles = listFiles(folder.getPath());
-        if (childFiles != null) {
-            for (RemoteFile file : childFiles) {
-                if (stopped) {
-                    return;
-                }
-                readToDeque(file);
-                if (file.isDirectory()) {
-                    listFilesAndRead(file);
-                }
-            }
+        if (childFiles == null) throw new IOException("Cannot list " + folder.getPath());
+        for (RemoteFile file : childFiles) {
+            if (stopped) return;
+            readToDeque(file);
+            if (file.isDirectory()) listFilesAndRead(file);
         }
     }
 
     private void readToDeque(RemoteFile file) throws Exception {
+        if (!fileExists(file.getPath())) throw new FileNotFoundException(file.getPath());
         fileIndex++;
         if (file.isDirectory()) {
             deque.add(new FileBlock(false,

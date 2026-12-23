@@ -335,6 +335,25 @@ public class ProtocolV4LoopbackTest {
         assertFileSha256Equals(emptyFile, new File(serverDownloadDest, "batch_s2c/nested/empty.txt"));
         assertFileSha256Equals(smallFile, new File(serverDownloadDest, "batch_s2c/nested/small.bin"));
 
+        List<String> terminal = new java.util.ArrayList<>();
+        server.sendFilesToShelf(Collections.singletonList(new RemoteFile(new File(clientRoot, "vanished"))),
+                downloadDestDir, clientDir, new RecordingTransferCallback() {
+                    @Override public void onReadFileError(String message) { terminal.add("read error"); }
+                    @Override public void onComplete(boolean upload, long traffic, long time) { terminal.add("success"); }
+                });
+        assertEquals(Collections.singletonList("read error"), terminal);
+
+        File blocked = new File(clientRoot, "blocked.bin");
+        writeRandomFile(blocked, 1, 123L);
+        assertTrue(new File(serverDownloadDest, blocked.getName()).mkdir());
+        terminal.clear();
+        server.sendFilesToShelf(Collections.singletonList(new RemoteFile(blocked)),
+                downloadDestDir, clientDir, new RecordingTransferCallback() {
+                    @Override public void onWriteFileError(String message) { terminal.add("write error"); }
+                    @Override public void onComplete(boolean upload, long traffic, long time) { terminal.add("success"); }
+                });
+        assertEquals(Collections.singletonList("write error"), terminal);
+
         // 5) Verify remote listFiles / mkdir / delete over v400 control channel
         assertTrue(server.createRemoteDir(clientRoot.getAbsolutePath(), "created_via_v4"));
         assertTrue(new File(clientRoot, "created_via_v4").isDirectory());

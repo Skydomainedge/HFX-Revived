@@ -57,6 +57,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertThrows;
 
 /** Unchanged defect characterizations coexist with unconditional regressions for repaired ownership. */
 public class Stage0CoreP0DefectBaselineTest {
@@ -113,34 +114,32 @@ public class Stage0CoreP0DefectBaselineTest {
         return new FileBlock(true, fileIndex, file.getPath(), 10000L + value, totalSize, index, 4, buffer);
     }
 
-    @Test public void p001DuplicateBlockZeroFalselyCompletes() throws Exception {
+    @Test public void p001DuplicateRejected() throws Exception {
         File file = temporary.newFile();
         LocalWriter call = writer(new LinkedBlockingDeque<ByteBuffer>());
         try {
             call.putBlock(block(file, 0, 8, 0, 1), 0);
             call.putBlock(block(file, 0, 8, 0, 2), 0);
             call.finishChannel(0);
-            call.call();
-            byte[] actual = Files.readAllBytes(file.toPath());
-            baseline("P0-01 duplicate blocks must be rejected, never complete a missing range",
-                    Arrays.equals(new byte[] {2, 2, 2, 2, 0, 0, 0, 0}, actual)
-                            && call.telemetry.count("setLastModified") == 1);
+            assertThrows(IOException.class, call::call);
+            assertEquals(1, Files.readAllBytes(file.toPath())[0]);
+            assertEquals(0, call.telemetry.count("setLastModified"));
         } finally { call.cancel(); }
     }
 
-    @Test public void p001MissingBlockEofFalselyCompletes() throws Exception {
+    @Test public void p001MissingBlockRejected() throws Exception {
         File file = temporary.newFile();
         LocalWriter call = writer(new LinkedBlockingDeque<ByteBuffer>());
         try {
             call.putBlock(block(file, 0, 8, 0, 1), 0);
             call.finishChannel(0);
-            call.call();
-            baseline("P0-01 EOF must reject incomplete file coverage",
-                    Files.readAllBytes(file.toPath())[7] == 0 && call.telemetry.count("setLastModified") == 1);
+            assertThrows(IOException.class, call::call);
+            assertTrue(call.isCanceled());
+            assertEquals(0, call.telemetry.count("setLastModified"));
         } finally { call.cancel(); }
     }
 
-    @Test public void p001FileIndexMetadataSwapWritesOriginalPath() throws Exception {
+    @Test public void p001MetadataSwapRejected() throws Exception {
         File first = temporary.newFile();
         File swapped = new File(temporary.getRoot(), "swapped");
         LocalWriter call = writer(new LinkedBlockingDeque<ByteBuffer>());
@@ -148,22 +147,22 @@ public class Stage0CoreP0DefectBaselineTest {
             call.putBlock(block(first, 7, 8, 0, 1), 0);
             call.putBlock(block(swapped, 7, 8, 1, 2), 0);
             call.finishChannel(0);
-            call.call();
-            baseline("P0-01 a live fileIndex must bind immutable metadata",
-                    !swapped.exists() && Files.readAllBytes(first.toPath())[7] == 2);
+            assertThrows(IOException.class, call::call);
+            assertFalse(swapped.exists());
+            assertEquals(0, call.telemetry.count("setLastModified"));
         } finally { call.cancel(); }
     }
 
-    @Test public void p001CompletedFileIndexReuseTruncatesOriginal() throws Exception {
+    @Test public void p001CompletedReplayRejected() throws Exception {
         File file = temporary.newFile();
         LocalWriter call = writer(new LinkedBlockingDeque<ByteBuffer>());
         try {
             call.putBlock(block(file, 7, 4, 0, 1), 0);
             call.putBlock(block(file, 7, 4, 0, 2), 0);
             call.finishChannel(0);
-            call.call();
-            baseline("P0-01 completed identities must reject replay",
-                    call.telemetry.count("setLength") == 2 && Files.readAllBytes(file.toPath())[0] == 2);
+            assertThrows(IOException.class, call::call);
+            assertEquals(1, call.telemetry.count("setLength"));
+            assertEquals(1, Files.readAllBytes(file.toPath())[0]);
         } finally { call.cancel(); }
     }
 
@@ -177,11 +176,11 @@ public class Stage0CoreP0DefectBaselineTest {
         };
     }
 
-    @Test public void p001VanishedSourceIsSilentlySkipped() throws Exception {
+    @Test public void p001VanishedSourceRejected() throws Exception {
         ReadFileCall call = reader(Collections.singletonList(new RemoteFile("vanished", "/vanished", 1, 4, false)));
         try {
-            call.call();
-            baseline("P0-01 vanished requested sources must report failure", call.takeBlock() == ReadFileCall.END_POINT);
+            assertThrows(IOException.class, call::call);
+            assertSame(ReadFileCall.READ_ERROR, call.takeBlock());
         } finally { call.cancelByUser(); }
     }
 
@@ -205,7 +204,7 @@ public class Stage0CoreP0DefectBaselineTest {
         @Override public void close() { open = false; }
     }
 
-    @Test public void p002NegativeLengthStrandsWriterAndBuffer() throws Exception {
+    @Test public void p002NegativeLengthReleasesWriterAndBuffer() throws Exception {
         LinkedBlockingDeque<ByteBuffer> buffers = new LinkedBlockingDeque<>();
         buffers.add(ByteBuffer.allocate(4));
         LocalWriter call = writer(buffers);
@@ -215,15 +214,15 @@ public class Stage0CoreP0DefectBaselineTest {
             out.writeShort(TransferIdentifiers.FILE);
             out.writeInt(0); out.writeUTF("ignored"); out.writeLong(0); out.writeLong(4); out.writeInt(0); out.writeInt(-1);
             out.flush();
-            boolean negativeLimit = false;
+
             try (Bytes input = new Bytes(bytes.toByteArray())) {
                 ReceiveFileCall receive = new ReceiveFileCall(0, new TransferConnection("loopback", new DataByteChannel(input)),
                         call, noop(TransferFileCallback.class), 4);
-                try { receive.call(); } catch (IllegalArgumentException expected) { negativeLimit = true; }
+                assertThrows(IOException.class, receive::call);
             }
-            await(() -> thread.getState() == Thread.State.WAITING, 500);
-            baseline("P0-02 malformed lengths must cancel/finish writer and recycle held buffer",
-                    negativeLimit && !task.isDone() && !call.isCanceled() && buffers.isEmpty());
+            task.get(2, TimeUnit.SECONDS);
+            assertTrue(call.isCanceled());
+            assertEquals(1, buffers.size());
         } finally { call.cancel(); join(thread); }
     }
 

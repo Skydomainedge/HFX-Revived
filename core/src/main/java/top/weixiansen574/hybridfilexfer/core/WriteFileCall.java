@@ -5,11 +5,13 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.LinkedBlockingDeque;
 
@@ -21,7 +23,7 @@ import java.util.concurrent.LinkedBlockingDeque;
  * each file is preallocated at most once ({@code preallocate=true}), kept in an LRU
  * handle pool (default capacity 12), written via {@code while (data.hasRemaining())},
  * and only closed + stamped with {@code setLastModified} once all blocks are written
- * (or when the transfer completes).</p>
+ * with exact coverage. Incomplete files are aborted at EOF.</p>
  */
 public abstract class WriteFileCall implements Callable<Void> {
     public static final int DEFAULT_MAX_OPEN_FILES = 12;
@@ -37,6 +39,8 @@ public abstract class WriteFileCall implements Callable<Void> {
     private boolean writerReturned;
     private boolean deferPeerCleanup = true;
 
+    private final Set<Integer> completed = new HashSet<>();
+    private final Set<String> destinations = new HashSet<>();
     private final Map<Integer, FileWriteState> activeFiles = new HashMap<>();
     private final LinkedHashMap<Integer, FileWriteState> openPool = new LinkedHashMap<>(16, 0.75f, true);
     private final List<DirEntry> createdDirs = new ArrayList<>();
@@ -61,26 +65,32 @@ public abstract class WriteFileCall implements Callable<Void> {
         final long lastModified;
         final long totalSize;
         final long expectedBlocks;
-        boolean preallocated = false;
-        long writtenBlocks = 0;
-        long writtenBytes = 0;
+        final int blockSize;
+        // Sparse indices avoid allocating a bitmap sized by an untrusted high index.
+        final Set<Integer> written = new HashSet<>();
         long cursor = -1;
         OpenFileHandle handle;
         ReceiveFile receiveFile;
 
-        FileWriteState(int fileIndex, String path, long lastModified, long totalSize, long expectedBlocks) {
-            this.fileIndex = fileIndex;
-            this.path = path;
-            this.lastModified = lastModified;
-            this.totalSize = totalSize;
-            this.expectedBlocks = expectedBlocks;
+        FileWriteState(FileBlock block) {
+            fileIndex = block.fileIndex;
+            path = block.path;
+            lastModified = block.lastModified;
+            totalSize = block.totalSize;
+            blockSize = block.blockSize;
+            expectedBlocks = block.calcBlockCount();
         }
 
-        boolean isComplete() {
-            if (totalSize == 0) {
-                return writtenBlocks >= 1;
+        void validate(FileBlock block) throws IOException {
+            // Fixed geometry gives each index exactly one legal, disjoint range.
+            if (!path.equals(block.path) || lastModified != block.lastModified
+                    || totalSize != block.totalSize || blockSize != block.blockSize
+                    || totalSize < 0 || expectedBlocks > Integer.MAX_VALUE
+                    || block.index < 0 || block.index >= expectedBlocks
+                    || block.getLength() != Math.min(blockSize, totalSize - block.getStartPosition())
+                    || written.contains(block.index)) {
+                throw new IOException("Invalid or duplicate block " + block.index + " for file " + fileIndex);
             }
-            return writtenBytes >= totalSize && writtenBlocks >= expectedBlocks;
         }
     }
 
@@ -101,6 +111,12 @@ public abstract class WriteFileCall implements Callable<Void> {
             FileBlock block = takeBlock();
             while (block != null) {
                 if (block.isDirectory()) {
+                    if (block.data != null || block.totalSize != 0 || block.index != 0) {
+                        recycleBuffer(block.data);
+                        throw new IOException("Invalid directory record");
+                    }
+                    registerDestination(block);
+                    completed.add(block.fileIndex);
                     tryMkdirs(block.path);
                     setFileLastModified(block.path, block.lastModified);
                     createdDirs.add(new DirEntry(block.path, block.lastModified));
@@ -114,12 +130,12 @@ public abstract class WriteFileCall implements Callable<Void> {
             if (cancelErrorMessage != null) {
                 throw new IOException(cancelErrorMessage);
             }
-            if (!canceled) {
+            if (!isCanceled()) {
                 finalizeAllRemaining();
             }
         } catch (Exception e) {
             pending = e;
-            if (e instanceof IOException) cancel();
+            cancel();
             throw e;
         } finally {
             synchronized (this) {
@@ -135,6 +151,9 @@ public abstract class WriteFileCall implements Callable<Void> {
                         }
                     }
                 } finally {
+                    completed.clear();
+                    destinations.clear();
+                    createdDirs.clear();
                     writerReturned = true;
                 }
             }
@@ -142,20 +161,25 @@ public abstract class WriteFileCall implements Callable<Void> {
         return null;
     }
 
+    private void registerDestination(FileBlock block) throws IOException {
+        if (block.fileIndex < 0 || block.path == null || block.path.isEmpty()
+                || completed.contains(block.fileIndex) || activeFiles.containsKey(block.fileIndex)
+                || !destinations.add(block.path)) {
+            throw new IOException("Invalid or reused destination for file " + block.fileIndex);
+        }
+    }
+
     private void writeBlock(FileBlock block) throws Exception {
         ByteBuffer data = block.data;
         try {
             FileWriteState state = activeFiles.get(block.fileIndex);
             if (state == null) {
-                createParentDirIfNotExists(block.path);
-                state = new FileWriteState(
-                        block.fileIndex,
-                        block.path,
-                        block.lastModified,
-                        block.totalSize,
-                        block.calcBlockCount());
+                registerDestination(block);
+                state = new FileWriteState(block);
                 activeFiles.put(block.fileIndex, state);
             }
+            state.validate(block);
+            if (state.receiveFile == null) createParentDirIfNotExists(block.path);
 
             OpenFileHandle handle = acquireHandle(state);
             FileChannel channel = handle.getChannel();
@@ -167,27 +191,20 @@ public abstract class WriteFileCall implements Callable<Void> {
             }
 
             data.flip();
-            int writtenForBlock = 0;
             while (data.hasRemaining()) {
                 int w = channel.write(data);
-                if (w < 0) {
+                if (w <= 0) {
                     throw new IOException("FileChannel.write returned " + w + " for " + state.path);
                 }
-                if (w == 0) {
-                    Thread.yield();
-                } else {
-                    state.cursor += w;
-                    writtenForBlock += w;
-                }
+                state.cursor += w;
             }
 
-            state.writtenBlocks++;
-            state.writtenBytes += writtenForBlock;
-
-            if (state.isComplete()) {
+            state.written.add(block.index);
+            if (state.written.size() == state.expectedBlocks) {
                 closeHandleForState(state);
                 state.receiveFile.complete(state.lastModified);
                 activeFiles.remove(state.fileIndex);
+                completed.add(state.fileIndex);
             }
         } finally {
             recycleBuffer(data);
@@ -216,9 +233,8 @@ public abstract class WriteFileCall implements Callable<Void> {
 
         if (state.receiveFile == null) state.receiveFile = beginReceiveFile(state.path, state.totalSize);
         OpenFileHandle handle = state.receiveFile.open();
-        state.preallocated = true;
         state.handle = handle;
-        state.cursor = 0;
+        state.cursor = -1;
         openPool.put(state.fileIndex, state);
         return handle;
     }
@@ -236,11 +252,8 @@ public abstract class WriteFileCall implements Callable<Void> {
     }
 
     private void finalizeAllRemaining() throws Exception {
-        List<FileWriteState> remaining = new ArrayList<>(activeFiles.values());
-        for (FileWriteState state : remaining) {
-            closeHandleForState(state);
-            state.receiveFile.complete(state.lastModified);
-            activeFiles.remove(state.fileIndex);
+        if (!activeFiles.isEmpty()) {
+            throw new IOException("Incomplete block coverage at EOF for " + activeFiles.size() + " file(s)");
         }
         // Re-apply directory mtimes in reverse order since creating child files updates parent mtime
         for (int i = createdDirs.size() - 1; i >= 0; i--) {
@@ -329,6 +342,7 @@ public abstract class WriteFileCall implements Callable<Void> {
             }
         }
         if (cleanup != null) throw cleanup;
+        activeFiles.clear();
     }
 
     public synchronized boolean isCanceled() {
