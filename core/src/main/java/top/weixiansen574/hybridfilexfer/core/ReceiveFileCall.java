@@ -71,9 +71,9 @@ public class ReceiveFileCall implements Callable<Void> {
                         ByteBuffer buffer = writeFileCall.getBuffer();
                         heldBuffer = buffer;
                         buffer.clear();
-                        if (length > buffer.capacity()) {
+                        if (length < 0 || length > buffer.capacity()) {
                             throw new IOException("Incoming block length " + length
-                                    + " exceeds buffer capacity " + buffer.capacity());
+                                    + " invalid for buffer capacity " + buffer.capacity());
                         }
                         buffer.limit(length);
                         while (buffer.hasRemaining()) {
@@ -113,7 +113,7 @@ public class ReceiveFileCall implements Callable<Void> {
                         throw new IOException("Unknown transfer frame header: " + header);
                 }
             }
-        } catch (IOException e) {
+        } catch (Exception e) {
             if (heldBuffer != null) {
                 writeFileCall.recycleBuffer(heldBuffer);
             }

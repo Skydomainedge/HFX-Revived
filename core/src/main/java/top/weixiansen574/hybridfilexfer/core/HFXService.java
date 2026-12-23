@@ -994,7 +994,7 @@ public abstract class HFXService {
             try {
                 ctChannel.writeBoolean(true);
                 if (ctChannel.readBoolean()) {
-                    if (writeFileCall.hadPeerInterruption()) throw new IOException("Interrupted transfer cannot complete successfully");
+                    if (writeFileCall.isCanceled()) throw new IOException("Interrupted transfer cannot complete successfully");
                     long totalDownloadTraffic = 0;
                     for (TransferConnection connection : connections) {
                         totalDownloadTraffic += connection.resetTotalTrafficInfo().downloadTraffic;

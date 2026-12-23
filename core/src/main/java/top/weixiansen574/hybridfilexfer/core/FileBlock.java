@@ -40,7 +40,7 @@ public class FileBlock implements Comparable<FileBlock> {
         if (totalSize == 0) {
             return 1;
         }
-        return (totalSize + blockSize - 1) / blockSize;
+        return 1 + (totalSize - 1) / blockSize;
     }
 
     public boolean isFile() {
