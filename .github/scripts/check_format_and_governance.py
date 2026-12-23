@@ -228,7 +228,7 @@ def check_workflow_timeouts_credentials_and_sdk(wf: Path, lines: list[str]) -> N
         calls = [line.partition(":")[2].strip() for line in body if line.startswith("    uses:")]
         if calls:
             target = REPO_ROOT / calls[0].removeprefix("./")
-            package_call = wf.name in ("release.yml", "attestation-only.yml") and job == "package"
+            package_call = wf.name in ("release.yml", "attestation-only.yml", "nightly.yml") and job == "package"
             callee = "_reusable-package.yml" if package_call else "_reusable-verify.yml"
             if calls != [f"./.github/workflows/{callee}"] or not target.is_file():
                 fail(f"{rel(wf)}: job {job} must resolve to the checked local workflow {callee}")
@@ -438,8 +438,37 @@ def workflow_contract_errors(workflows: dict[str, str], scorecard_policy: str) -
          and all(f"            {asset}" in asset_upload.splitlines() for asset in provenance_assets("inputs.version_tag")),
          "shared packaging must use verified Windows binaries and upload all three assets")
     issues.extend(branch_attestation_errors(workflows))
+    if "nightly.yml" in workflows:
+        issues.extend(nightly_workflow_errors(workflows["nightly.yml"]))
     issues.extend(scorecard_errors(workflows, scorecard_policy))
     return issues
+
+
+def nightly_workflow_errors(workflow: str) -> list[str]:
+    errors = []
+    header, _, jobs_text = workflow.partition("\njobs:\n")
+    events, _, permissions = header.partition("\npermissions:\n")
+    if (events.partition("\non:\n")[2].strip("\n").splitlines()
+            != ["  schedule:", "    - cron: '0 2 * * *'", "  workflow_dispatch:"]
+            or permissions.strip("\n") != "  contents: read"
+            or re.search(r"(?m)^ +(?:permissions|secrets|continue-on-error):", jobs_text)):
+        errors.append("nightly: require scheduled/manual triggers and read-only jobs without secrets or ignored failures")
+    jobs = workflow_jobs(workflow)
+    metadata = jobs.get("metadata", "").splitlines()
+    verify = jobs.get("verify", "").splitlines()
+    package = jobs.get("package", "").splitlines()
+    if (set(jobs) != {"metadata", "verify", "package"}
+            or "    if: ${{ github.ref == 'refs/heads/ci-build' }}" not in metadata
+            or any(line.startswith("    if:") for line in verify + package)
+            or not all(line in verify for line in ("    needs: metadata",
+                                                  "    uses: ./.github/workflows/_reusable-verify.yml",
+                                                  "      target: windows", "      mode: full"))
+            or not all(line in package for line in ("    needs: [metadata, verify]",
+                                                   "    uses: ./.github/workflows/_reusable-package.yml",
+                                                   "      version_tag: ${{ needs.metadata.outputs.version_tag }}",
+                                                   "      is_prerelease: true", "      is_dry_run: true"))):
+        errors.append("nightly: require ci-build metadata and successful Windows full verification before dry-run packaging")
+    return errors
 
 
 def provenance_assets(version_source: str) -> tuple[str, ...]:

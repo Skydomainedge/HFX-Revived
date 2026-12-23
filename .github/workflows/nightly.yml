@@ -1,0 +1,43 @@
+name: Nightly Preview Build
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    name: Generate Preview Version
+    # GitHub runs scheduled workflows on the default branch.
+    if: ${{ github.ref == 'refs/heads/ci-build' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version_tag: ${{ steps.version.outputs.version_tag }}
+    steps:
+      - name: Set Preview Version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'version_tag=nightly-%s-%s\n' "$(date -u +%Y%m%d)" "${GITHUB_SHA:0:7}" >> "${GITHUB_OUTPUT}"
+
+  verify:
+    name: Verify Windows Preview
+    needs: metadata
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      target: windows
+      mode: full
+
+  package:
+    name: Package Nightly Preview
+    needs: [metadata, verify]
+    uses: ./.github/workflows/_reusable-package.yml
+    with:
+      version_tag: ${{ needs.metadata.outputs.version_tag }}
+      is_prerelease: true
+      is_dry_run: true
