@@ -3,8 +3,9 @@ package top.weixiansen574.hybridfilexfer.core.stage0;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import java.io.File;
-import java.lang.management.ManagementFactory;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +15,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +33,7 @@ import top.weixiansen574.hybridfilexfer.core.TransferConnection;
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /** Monotonic observations: absent endpoints remain null, including in aggregate statistics. */
@@ -40,12 +43,23 @@ final class Stage0TimelineSupport {
     static final long QUIET_MS = FULL ? 3500 : 150;
     static final Gson JSON = new GsonBuilder().serializeNulls().setPrettyPrinting().create();
     static final String HEAD = "51e8850325426e3a3261547dce9d27cf4c012c42";
-    static final File REPO = Stage0BenchmarkSupport.REPO;
-    static final Path OUTPUT = REPO.toPath().resolve("core/build/stage0-timeline/" + (FULL ? "full" : "smoke")
-            + "/run-" + java.util.UUID.randomUUID());
-    static final Map<String, String> HISTORICAL_RESOURCES = historicalResources();
+    private static final String HISTORICAL_MANIFEST = "/stage0-history/jvm_193359.json";
+    private static final String HISTORICAL_MANIFEST_SHA =
+            "b4b316da3adfc04c4288a23ff7c340ffa518abe91e41752cc464eaea0884d876";
+    private static final String HISTORICAL_FIXTURE_PREFIX = "core/src/test/java/top/weixiansen574/hybridfilexfer/core/stage0/";
+    private static final String HANDSHAKE_FIXTURE = HISTORICAL_FIXTURE_PREFIX + "Stage0HandshakeLifecycleTest.java";
+    // The handshake snapshot was preserved in Git (25b53bf) and is absent from the JVM manifest.
+    private static final String HANDSHAKE_FIXTURE_SHA =
+            "e7d5939b186869613706c187b256492c6a6bbf43822019c3018d9a6f84570c80";
+    private static final Map<String, String> HISTORICAL_RESOURCES = historicalResources();
     private static final AtomicInteger IDS = new AtomicInteger();
     private Stage0TimelineSupport() { }
+
+    private static final class Checkout {
+        static final File REPO = Stage0BenchmarkSupport.REPO;
+        static final Path OUTPUT = REPO.toPath().resolve("core/build/stage0-timeline/" + (FULL ? "full" : "smoke")
+                + "/run-" + java.util.UUID.randomUUID());
+    }
 
     static Map<String, Object> map(Object... values) {
         Map<String, Object> result = new LinkedHashMap<>();
@@ -214,91 +228,86 @@ final class Stage0TimelineSupport {
     }
 
     static void write(Path file, Object value) throws Exception {
-        Path root = REPO.toPath().resolve("core/build/stage0-timeline").toAbsolutePath().normalize();
+        Path root = Checkout.REPO.toPath().resolve("core/build/stage0-timeline").toAbsolutePath().normalize();
         Path destination = file.toAbsolutePath().normalize(); assertTrue(destination.startsWith(root));
         Files.createDirectories(destination.getParent());
         Files.write(destination, (JSON.toJson(value) + "\n").getBytes(StandardCharsets.UTF_8));
     }
     static void deleteDataset(Path directory) throws Exception {
-        Path root = OUTPUT.toAbsolutePath().normalize();
+        Path root = Checkout.OUTPUT.toAbsolutePath().normalize();
         assertTrue(directory.toAbsolutePath().normalize().startsWith(root));
         try (java.util.stream.Stream<Path> paths = Files.walk(directory)) {
             Path[] ordered = paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new);
             for (Path path : ordered) Files.delete(path);
         }
     }
-    static String sha(Path path) throws Exception {
-        try (java.io.InputStream input = Files.newInputStream(path)) { return sha(input); }
-    }
-    private static String sha(java.io.InputStream input) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] buffer = new byte[65536]; int count;
-        while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
-        StringBuilder text = new StringBuilder();
-        for (byte value : digest.digest()) text.append(String.format("%02x", value & 255));
-        return text.toString();
+    private static String sha(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
     private static Map<String, String> historicalResources() {
-        String prefix = "core/src/test/java/top/weixiansen574/hybridfilexfer/core/stage0/";
         Map<String, String> resources = new LinkedHashMap<>();
         for (String name : new String[]{"Stage0AdmissionShutdownTest.java", "Stage0CoreP0DefectBaselineTest.java",
-                "Stage0MonitorRecording.java", "Stage0PcControlBridge.java"}) {
-            resources.put(prefix + name, "/stage0-history/core20-original-inputs/" + name + ".txt");
+                "Stage0HandshakeLifecycleTest.java", "Stage0MonitorRecording.java", "Stage0PcControlBridge.java"}) {
+            resources.put(HISTORICAL_FIXTURE_PREFIX + name, "/stage0-history/core20-original-inputs/" + name + ".txt");
         }
         return Collections.unmodifiableMap(resources);
     }
-    private static String historicalFixtureSha(String file, Function<String, java.io.InputStream> openResource) throws Exception {
-        String resource = HISTORICAL_RESOURCES.get(file);
-        if (resource != null) {
-            try (java.io.InputStream input = openResource.apply(resource)) {
-                assertTrue("missing fixed historical input: " + file, input != null);
-                return sha(input);
-            }
+    private static byte[] readHistoricalResource(String resource, Function<String, InputStream> openResource)
+            throws Exception {
+        try (InputStream input = openResource.apply(resource)) {
+            assertTrue("missing fixed historical input: " + resource, input != null);
+            return input.readAllBytes();
         }
-        return sha(REPO.toPath().resolve(file));
     }
     static Map<String, Object> baseline() throws Exception {
         return baseline(Stage0TimelineSupport.class::getResourceAsStream);
     }
-    static Map<String, Object> baseline(Function<String, java.io.InputStream> openResource) throws Exception {
-        Path workspace = REPO.toPath().getParent().getParent();
-        Path manifest = workspace.resolve("v5_planning/evidence/stage0_51e8850/jvm_193359.json");
-        JsonObject snapshot = JSON.fromJson(new String(Files.readAllBytes(manifest), StandardCharsets.UTF_8), JsonObject.class);
+    static Map<String, Object> baseline(Function<String, InputStream> openResource) throws Exception {
+        byte[] manifest = readHistoricalResource(HISTORICAL_MANIFEST, openResource);
+        String manifestSha = sha(manifest);
+        assertEquals("frozen fixture changed: " + HISTORICAL_MANIFEST, HISTORICAL_MANIFEST_SHA, manifestSha);
+        JsonObject snapshot = JSON.fromJson(new String(manifest, StandardCharsets.UTF_8), JsonObject.class);
         assertEquals(HEAD, snapshot.get("git_sha").getAsString());
         JsonObject fixtures = snapshot.getAsJsonObject("fixtures"); assertEquals(28, fixtures.size());
-        assertTrue("historical mapping absent from frozen manifest", fixtures.keySet().containsAll(HISTORICAL_RESOURCES.keySet()));
         Map<String, Object> identities = new LinkedHashMap<>();
-        int currentMatches = 0;
-        for (String file : fixtures.keySet()) {
-            String expected = fixtures.get(file).getAsString();
-            String current = sha(REPO.toPath().resolve(file));
-            String historical = historicalFixtureSha(file, openResource);
-            assertEquals("frozen fixture changed: " + file, expected, historical);
-            if (expected.equals(current)) currentMatches++;
-            identities.put(file, map("expected_sha256", expected, "current_source_sha256", current,
-                    "current_source_matches_historical", expected.equals(current),
-                    "historical_input_sha256", historical, "historical_original_resource", HISTORICAL_RESOURCES.get(file)));
+        for (Map.Entry<String, String> entry : HISTORICAL_RESOURCES.entrySet()) {
+            String file = entry.getKey();
+            String resource = entry.getValue();
+            String expected;
+            if (HANDSHAKE_FIXTURE.equals(file)) {
+                expected = HANDSHAKE_FIXTURE_SHA;
+            } else {
+                JsonPrimitive checksum = fixtures.getAsJsonPrimitive(file);
+                assertNotNull("historical mapping absent from frozen manifest: " + file, checksum);
+                expected = checksum.getAsString();
+            }
+            String historical = sha(readHistoricalResource(resource, openResource));
+            assertEquals("frozen fixture changed: " + resource, expected, historical);
+            identities.put(file, map("expected_sha256", expected, "historical_input_sha256", historical,
+                    "historical_original_resource", resource));
         }
+        // The full manifest records provenance for 28 files. Only bundled snapshots are verified here.
         return map("historical_baseline_git_sha", HEAD, "historical_baseline_branch", snapshot.get("branch").getAsString(),
-                "historical_manifest_sha256", sha(manifest), "historical_fixture_count", fixtures.size(),
+                "historical_manifest_sha256", manifestSha, "historical_fixture_count", fixtures.size(),
                 "historical_original_resource_count", HISTORICAL_RESOURCES.size(),
-                "current_source_match_count", currentMatches, "current_source_mismatch_count", fixtures.size() - currentMatches,
                 "fixture_identities", identities,
                 "historical_command_exit", snapshot.get("exit_code").getAsInt(),
-                "current_run_is_historical_baseline", false,
-                "current_git_sha", Stage0BenchmarkSupport.command("git", "rev-parse", "HEAD").trim());
+                "current_run_is_historical_baseline", false);
     }
     static Map<String, Object> environment() throws Exception {
         Map<String, Object> result = baseline();
+        result.put("current_git_sha", Stage0BenchmarkSupport.command("git", "rev-parse", "HEAD").trim());
+        Path repo = Checkout.REPO.toPath();
         Map<String, String> sourceHashes = new LinkedHashMap<>();
-        try (java.nio.file.DirectoryStream<Path> sources = Files.newDirectoryStream(REPO.toPath().resolve(
+        try (java.nio.file.DirectoryStream<Path> sources = Files.newDirectoryStream(repo.resolve(
                 "core/src/test/java/top/weixiansen574/hybridfilexfer/core/stage0"), "Stage0Timeline*.java")) {
-            for (Path source : sources) sourceHashes.put(REPO.toPath().relativize(source).toString().replace('\\', '/'), sha(source));
+            for (Path source : sources) sourceHashes.put(repo.relativize(source).toString().replace('\\', '/'),
+                    sha(Files.readAllBytes(source)));
         }
         result.put("timeline_fixture_sha256", sourceHashes);
         result.putAll(map("jvm_version", System.getProperty("java.runtime.version"), "os_name", System.getProperty("os.name"),
                 "os_arch", System.getProperty("os.arch"), "cpu_count", Runtime.getRuntime().availableProcessors(),
-                "disk_type", "unidentified; filesystem " + Files.getFileStore(REPO.toPath()).type(),
+                "disk_type", "unidentified; filesystem " + Files.getFileStore(repo).type(),
                 "clock", "System.nanoTime; absolute endpoints share one JVM clock", "mode", FULL ? "full" : "smoke",
                 "warmup_runs", FULL ? 3 : 0, "sample_count_per_scenario", FULL ? 10 : 1,
                 "terminal_observation_ms", TERMINAL_MS, "quiescence_observation_ms", QUIET_MS,
