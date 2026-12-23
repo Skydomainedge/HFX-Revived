@@ -235,6 +235,12 @@ foreach ($l in $labels) {
 4. 合并后跟踪默认分支首次每周 Scorecard 运行。在 **Actions → Release → Run workflow** 中选择 `Branch: main`、`version_tag: v0.0.0-dryrun`、`dry_run: true`，下载 `release-bundle-v0.0.0-dryrun` 并核验 APK、Windows x64 ZIP 与 `SHA256SUMS.txt`。演练仅上传 Actions 产物，跳过来源证明和 Release 创建。
 5. 正式版本由维护者在受保护的 `main` 上推送 SemVer 标签。发布工作流执行 Linux / Windows 全量验证和只读打包，发布作业核对最终 APK、Windows x64 ZIP 与 `SHA256SUMS.txt`，再为这三项资产生成构建来源证明并创建 Draft Release。维护者复核后手动公开。
 
+## `ci-build` 集成与 GitHub Auto Merge
+
+`ci-build` 用于汇集和验证待集成变更。经批准的自动化可在已有授权范围内，从工作分支向 `ci-build` 创建 PR，集成完成后再从 `ci-build` 向 `main` 创建 PR。两阶段均使用 Conventional Commits 标题，保持第三节所述的 Actions 默认只读权限。
+
+仓库已允许 Auto Merge 时，自动化可为符合条件的 PR 启用自动合并。启用前须单独确认目标分支规则未强制的项目验收项（如 `CI / Lint & Security Audit`）已通过。GitHub 仅在目标分支要求的检查、审阅及讨论解决等条件全部满足后执行合并。自动化不得绕过三项项目检查、必要审阅或分支保护。
+
 ## G08 / G09 云端分支验收快照
 
 2026-12-18 的验收记录对应 `ci/v4.5-0-ci-v2-g08-g09` 推送提交 `b837a115d9220aa987e6fa9b01e7ed33e8093e6d`，累计范围包含 M-0a 至 M-0c 和前序 CI 治理。截至该快照，仍待维护者发起 PR、确认三个项目验收项并完成审阅。正式签名和发布按上一节执行。
